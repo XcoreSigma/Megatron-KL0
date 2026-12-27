@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Experiment runs, logs & large artifacts
+runs/
+outputs/
+checkpoints/
+*.log
+*.gpu.log
+*.safetensors
+*.pt
+*.pth
+*.bin
+*-source/
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.tmp

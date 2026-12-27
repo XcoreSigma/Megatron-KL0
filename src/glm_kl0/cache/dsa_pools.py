@@ -1,0 +1,61 @@
+"""Single live sequence, absolute positions. Only pool newly completed DSA groups."""
+import os
+import torch
+
+from glm_kl0.cache.dsa_cache import bits_diff, pooled_indexer_topk
+
+
+def select(cache, p, end, capacity):
+    idx = cache.layer.indexer
+    size, top = idx.pool_size, idx.topk
+    assert top % size == 0 and end == cache.length + 1
+    count, tail = divmod(end, size)
+    k = p["ik"]
+    device = k.device
+    done = cache.record.get("pools", 0)
+    if count > done:
+        span = slice(done * size, count * size)
+        keys = k[span].view(count - done, size, -1)
+        gates = p["gates"][span].float().view(count - done, size, -1)
+        weight = (gates + idx.index_kpool_compress_ape.float()).softmax(1)
+        new = (keys.float() * weight).sum(1).to(k.dtype)
+        if "pool" not in cache.data or len(cache.data["pool"]) < count:
+            buf = new.new_empty((capacity // size, new.shape[-1]))
+            if done:
+                buf[:done].copy_(cache.data["pool"][:done])
+            cache.data["pool"] = buf
+        cache.data["pool"][done:count].copy_(new)
+        cache.record["pools"] = count
+    if os.getenv("STABLE_IX", "1") not in ("", "0", "false", "False"):
+        from glm_kl0.ops.sparse_order import indices
+
+        keys = cache.data["pool"][:count] if count else k[:0]
+        out = indices(p["iq"][:1], keys, p["weights"][:1], torch.tensor([end], device=device), size, top)
+    else:
+        width = (top + size - 1 + 63) // 64 * 64
+        out = torch.full((1, 1, width), -1, dtype=torch.int32, device=device)
+        offsets = torch.arange(size, device=device)
+        if count:
+            keys = cache.data["pool"][:count]
+            scores = torch.einsum("qhd,gd->qhg", p["iq"][:1].float(), keys.float()).relu_()
+            scores = (scores * p["weights"][:1].float().unsqueeze(-1)).sum(1)
+            keep = min(count, top // size)
+            selected = scores.topk(keep, dim=-1).indices
+            out[0, 0, : keep * size] = (selected.unsqueeze(-1) * size + offsets).flatten()
+        if tail:
+            out[0, 0, top : top + tail] = count * size + offsets[:tail]
+    if os.getenv("CHECK_POOLS"):
+        other = pooled_indexer_topk(
+            p["iq"][:1],
+            k,
+            p["weights"][:1],
+            p["gates"],
+            idx.index_kpool_compress_ape,
+            out.new_tensor([0, end]),
+            top,
+            size,
+            query_start=end - 1,
+        )
+        assert bits_diff(out, other) == 0, end
+        cache.record["pool_checks"] = cache.record.get("pool_checks", 0) + 1
+    return out

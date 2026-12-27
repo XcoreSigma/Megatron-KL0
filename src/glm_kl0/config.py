@@ -1,0 +1,90 @@
+"""Central configuration for single-framework Megatron KL0 training and rollout."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+
+
+def _flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("", "0", "false", "no", "off")
+
+
+@dataclass(frozen=True)
+class KL0Config:
+    """Runtime toggles for strict train-inference KL0 and deterministic training."""
+
+    # Deterministic DSA backward backend: "persistent" (recommended), "blocked", or "atomic".
+    dsa_backward: str = "persistent"
+    persistent_ctas: int = 132
+    persistent_threads: int = 512
+    persistent_workspace_mib: int = 1200
+    check_dsa_indices: bool = True
+
+    # KDA operator fix: disable FLA safe_gate prefix dependence with head_dim=128 specialization.
+    causal_kda: bool = True
+
+    # Stable DSA indexer scoring (128x128 FP32 tiles + stable argsort).
+    stable_dsa_index: bool = True
+
+    # Fixed 128-row projection tiling for length invariance.
+    tiled_linear: bool = True
+    tiled_mhc: bool = True
+    tiled_router: bool = True
+    disable_bf16_reduced_precision: bool = True
+
+    # MoE deterministic row bucketing.
+    # Recommended: train_pad="floor" (non-empty >=256, 128-multiple), rollout_pad="active" (non-empty >=128).
+    train_moe_pad: str = "floor"
+    rollout_moe_pad: str = "active"
+    moe_capacity_rows: int = 2048
+
+    # Response-only LP_CHUNK=1 logprob wrapper (cuts ~2s host/all_reduce overhead while preserving exactness).
+    response_only_logprob: bool = True
+
+    # Dual-cache Megatron incremental rollout.
+    cache_tile: int = 128
+    compact_decode: bool = True
+    reuse_kda_bounds: bool = True
+
+    # Optional cross-node Triton autotune pinning.
+    triton_pin_mode: str = ""
+
+    def validate(self) -> "KL0Config":
+        if self.dsa_backward not in ("persistent", "blocked", "atomic"):
+            raise ValueError(f"Unsupported dsa_backward: {self.dsa_backward}")
+        if self.train_moe_pad not in ("fixed", "floor", "active", "bucket", "cap512", "native"):
+            raise ValueError(f"Unsupported train_moe_pad: {self.train_moe_pad}")
+        if self.rollout_moe_pad not in ("fixed", "floor", "active", "bucket", "cap512", "native"):
+            raise ValueError(f"Unsupported rollout_moe_pad: {self.rollout_moe_pad}")
+        if self.cache_tile <= 0:
+            raise ValueError(f"cache_tile must be positive, got {self.cache_tile}")
+        if self.moe_capacity_rows <= 0:
+            raise ValueError(f"moe_capacity_rows must be positive, got {self.moe_capacity_rows}")
+        return self
+
+    @classmethod
+    def from_env(cls) -> "KL0Config":
+        return cls(
+            dsa_backward=os.getenv("DSA_BACKEND", os.getenv("MODE", "persistent")),
+            persistent_ctas=int(os.getenv("PERSISTENT_CTAS", "132")),
+            persistent_threads=int(os.getenv("PERSISTENT_THREADS", "512")),
+            persistent_workspace_mib=int(os.getenv("PERSISTENT_WORKSPACE_MIB", "1200")),
+            check_dsa_indices=_flag("CHECK_DSA_INDICES", True),
+            causal_kda=_flag("CAUSAL_DIAG", True),
+            stable_dsa_index=_flag("STABLE_IX", True),
+            tiled_linear=_flag("TILED", True),
+            tiled_mhc=_flag("MHC_TILES", True),
+            tiled_router=_flag("ROUTER_TILES", True),
+            disable_bf16_reduced_precision=_flag("NO_BF16_RED", True),
+            train_moe_pad=os.getenv("TRAIN_PAD", "floor"),
+            rollout_moe_pad=os.getenv("MOE_PAD", "active"),
+            moe_capacity_rows=int(os.getenv("EXPERT_ROWS", "2048")),
+            response_only_logprob=_flag("RESP_ONLY_LP", True),
+            cache_tile=int(os.getenv("TILE", "128")),
+            compact_decode=_flag("FAST", True),
+            reuse_kda_bounds=_flag("REUSE_BOUNDS", True),
+            triton_pin_mode=os.getenv("PIN", ""),
+        ).validate()
