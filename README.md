@@ -8,13 +8,13 @@ All operator patches and KL0 guards are implemented as standalone, non-invasive 
 
 | Dimension | Verified Result | Reference |
 |---|---|---|
-| **Strict KL0** | 16 steps × 4 reqs × 16 tokens (**1,024 / 1,024** positions): 0 FP32 logprob mismatches, 0 full-vocab logit mismatches, **max FP64 KL = 0.0** | [flex4_cache_perf.md](docs/reports/flex4_cache_perf.md) |
-| **Backward Determinism** | **64 / 64** per-rank training records bit-exact (main grads, updated params, Adam state) across independent runs | [train_rows.md](docs/reports/train_rows.md) |
+| **Strict KL0 (Short & Long)** | 16 steps × 2K+16 (**1,024/1,024**), 3 steps × 2K+512 (**6,144/6,144**), and batched decode `R=512..1024, B=4..64` (**59,392/59,392**): **0** FP32 logprob mismatches, **max FP64 KL = 0.0** | [train_accel.md](docs/reports/train_accel.md), [e2e_bench.md](docs/reports/e2e_bench.md) |
+| **Backward Determinism** | **64 / 64** per-rank training records bit-exact (main grads, updated params, Adam state) across independent runs & P0+P1 vs `floor` 16-step full audit | [train_rows.md](docs/reports/train_rows.md), [train_accel.md](docs/reports/train_accel.md) |
 | **Variable-Length & Rank Swap** | 12 staggered requests (prompt 2,043–2,177, response 9–32), **243 / 243** KL0, 12/12 rank-swapped replays identical | [train_rows.md](docs/reports/train_rows.md) |
 | **DSA Persistent CTA Backward** | 4096 synthetic input: **25.55 ms** vs. native nondeterministic Atomic **51.86 ms** (**~2× faster**, bit-exact repeatable) | [dsa_persistent_bwd.md](docs/reports/dsa_persistent_bwd.md) |
-| **Dual-Cache Rollout Speedup** | Sampling throughput **44.11 → 116.94 token/s** (**2.65×**); decode P50 **89.98 → 30.67 ms** | [flex4_cache_perf.md](docs/reports/flex4_cache_perf.md) |
-| **Train-Side MoE Bucketing** | `TRAIN_PAD=floor` (non-empty ≥256, 128-multiple): expert rows **-83.7%**, expert time **-68.4%**, peak VRAM **-5.28 GiB/GPU**, 64/64 exact | [train_rows.md](docs/reports/train_rows.md) |
-| **Train-Side KL0 Cost & Fix** | Response-only `LP_CHUNK=1` cuts train step **2,472.4 → 450.1 ms** (**5.49×**, -81.8%, 64/64 `grad_norm` exact), leaving **+46.0% (1.46×)** intrinsic KL0 cost vs. native Megatron (**308.3 ms**) | [train_profile_and_cost.md](docs/reports/train_profile_and_cost.md) |
+| **Batched Dual-Cache Rollout** | Single-seq cache **44.1 → 116.9 tok/s** (**2.65×**); `BatchedDualRollout` (`B_local≤128` in 1 tile) scales to **1,151.8 tok/s** at `R=512, B=64` (**~9.8×** vs sequential) with **0/59,392** KL0 diffs | [e2e_bench.md](docs/reports/e2e_bench.md) |
+| **Train-Side P0 + P1 + Triton** | **2K+16**: `2,472.4 → 391.6 ms` (**6.31×**, P0+P1 100% bit-exact vs `floor`, 91.4% `output_layer` tiles skipped; **379.5 ms / 1.21× native** with Triton `det_logprob`). **2K+512**: `790.6 → 438.2 ms` (**1.80×**, **1.26× native**) | [train_accel.md](docs/reports/train_accel.md) |
+| **E2E vs Megatron + SGLang** | On 4×H200 (`R=512, B=64`): Shared Megatron KL0 **975.9 tok/s** (`33.6s`) vs SGLang `TP=4` non-det + Native (`5.81s`, 0-sync, `5.78×`) and SGLang `TP=4 --det` + Native (`11.67s`, 0-sync, `2.88×`) | [e2e_bench.md](docs/reports/e2e_bench.md) |
 
 ## Repository Structure
 
@@ -35,12 +35,16 @@ glm-kl0/
 │   │   ├── tiled.py               # 128-row tiled Linear / Dense MLP / output_layer
 │   │   ├── mhc_tiles.py           # 128-row tiled FP32 mHC projection
 │   │   ├── router_tiles.py        # 128-row tiled FP32 MoE router gating
-│   │   ├── resp_logprob.py        # Response-only LP_CHUNK=1 logprob wrapper
+│   │   ├── indexer_tiles.py       # 128-row tiled FP32 DSA indexer weights_proj & compress_gate
+│   │   ├── resp_logprob.py        # P0: Response-only LP_CHUNK=1 logprob + TP=1 all_reduce skip
+│   │   ├── sparse_output.py       # P1: Sparse active-tile output_layer (skips 77%-91% tiles)
+│   │   ├── det_logprob.py         # P0+: Batch-size-invariant Triton logprob + entropy kernel
 │   │   ├── dynamic_rows.py        # Optional decode-only row matching control
 │   │   └── triton_pin.py          # Cross-node Triton autotune choice pinning
 │   ├── cache/                     # Dual-cache Megatron incremental rollout
 │   │   ├── dsa_cache.py           # DSA KV cache base
 │   │   ├── compact_dsa.py         # Single-live-token CompactDSA decode
+│   │   ├── batched_cache.py       # BatchedDualRollout (packs B_local<=128 into 1 decode tile)
 │   │   ├── dsa_pools.py           # Incremental DSA index pool selection
 │   │   ├── kda_cache.py           # KDA 64-token block-boundary state & short-conv cache
 │   │   └── sampling.py            # Rollout context & shadow check helpers
@@ -83,5 +87,6 @@ bash scripts/run_kl0.sh
 ## Current Scope & Known Boundaries
 
 - Verified on single-node H200 (4 GPUs, EP4, TP/PP/CP=1, BF16) with 4-layer real HF weights (3 KDA + 1 DSA, 288 experts) and 8-layer random-init weights (checkpoint resume & cross-node Triton pin).
-- `resp_logprob.py` passed 64/64 `grad_norm` bit-exact checks in fixed-token ablations; full 16-step end-to-end parameter/Adam state audit and unknown-EOS / long-response / full 45-layer validation remain future milestones.
+- `resp_logprob.py` (P0) + `sparse_output.py` (P1) passed full 16-step end-to-end parameter/gradient/Adam bit-exact audit vs `train-rows/floor`; `det_logprob.py` + `indexer_tiles.py` + `batched_cache.py` passed 6,144/6,144 (`R=512` single-seq) and 59,392/59,392 (`R=512..1024, B=4..64` batched) strict KL0 audits.
+- Next milestones: vectorized `BatchedDsaLayer` + decode CUDA Graph (P2) to close remaining rollout gap vs SGLang, unknown-EOS handling, and full 45-layer validation.
 - See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed design rationale.

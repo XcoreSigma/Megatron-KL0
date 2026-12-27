@@ -55,6 +55,11 @@ def main():
             rollout_mask_sums=[count],
         )
 
+    if cfg.triton_det_logprob:
+        from glm_kl0.determinism.det_logprob import calculate_log_probs_and_entropy as sample_calc_lp
+    else:
+        sample_calc_lp = calculate_log_probs_and_entropy
+
     @torch.no_grad()
     def sample(prompt, seed, marks=None, forced=None, count=None):
         m.eval()
@@ -86,7 +91,7 @@ def main():
             if not marks:
                 assert row.isfinite().all() and row.std() > 0
             new = forced[step_idx : step_idx + 1] if forced is not None else torch.multinomial(row.softmax(0), 1, generator=gen)
-            value, _ = calculate_log_probs_and_entropy(
+            value, _ = sample_calc_lp(
                 row[None].clone(),
                 new,
                 mpu.get_tensor_model_parallel_group(),
@@ -122,9 +127,13 @@ def main():
         orig_lp = loss_module.get_log_probs_and_entropy
 
         def observe_lp(logits, **kw):
+            from glm_kl0.determinism import resp_logprob, sparse_output
+
             end = kw["total_lengths"][0] - 1
             count = kw["response_lengths"][0]
-            captured.setdefault("rows", []).append(logits[0, end - count : end].detach().float().clone())
+            layout = sparse_output.get_active_layout(logits.size(1)) if cfg.sparse_output_layer else None
+            row_slice = resp_logprob.extract_rows(logits[0], end - count, end, layout)
+            captured.setdefault("rows", []).append(row_slice.detach().float().clone())
             out = orig_lp(logits, **kw)
             captured.setdefault("logp", []).append(out[1]["log_probs"][0].detach().float().clone().flatten())
             return out

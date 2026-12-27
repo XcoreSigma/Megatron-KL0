@@ -33,6 +33,7 @@ class KL0Config:
     tiled_linear: bool = True
     tiled_mhc: bool = True
     tiled_router: bool = True
+    tiled_indexer: bool = True
     disable_bf16_reduced_precision: bool = True
 
     # MoE deterministic row bucketing.
@@ -41,8 +42,10 @@ class KL0Config:
     rollout_moe_pad: str = "active"
     moe_capacity_rows: int = 2048
 
-    # Response-only LP_CHUNK=1 logprob wrapper (cuts ~2s host/all_reduce overhead while preserving exactness).
+    # Training-side KL0 accelerators (P0 / P1 / Triton det_logprob).
     response_only_logprob: bool = True
+    sparse_output_layer: bool = True
+    triton_det_logprob: bool = False
 
     # Dual-cache Megatron incremental rollout.
     cache_tile: int = 128
@@ -78,11 +81,14 @@ class KL0Config:
             tiled_linear=_flag("TILED", True),
             tiled_mhc=_flag("MHC_TILES", True),
             tiled_router=_flag("ROUTER_TILES", True),
+            tiled_indexer=_flag("INDEXER_TILES", True),
             disable_bf16_reduced_precision=_flag("NO_BF16_RED", True),
             train_moe_pad=os.getenv("TRAIN_PAD", "floor"),
             rollout_moe_pad=os.getenv("MOE_PAD", "active"),
             moe_capacity_rows=int(os.getenv("EXPERT_ROWS", "2048")),
             response_only_logprob=_flag("RESP_ONLY_LP", True),
+            sparse_output_layer=_flag("SPARSE_OUTPUT", True),
+            triton_det_logprob=_flag("DET_TRITON_LP", False),
             cache_tile=int(os.getenv("TILE", "128")),
             compact_decode=_flag("FAST", True),
             reuse_kda_bounds=_flag("REUSE_BOUNDS", True),

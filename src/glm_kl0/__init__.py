@@ -70,13 +70,28 @@ def install_kl0(
         install_sparse_order()
         installed["stable_dsa_index"] = True
 
+    if cfg.tiled_indexer:
+        from glm_kl0.determinism.indexer_tiles import install as install_indexer_tiles
+
+        install_indexer_tiles(tile=cfg.cache_tile)
+        installed["tiled_indexer"] = True
+
     # 2. Numerical alignment & training optimizations
     if cfg.tiled_linear:
         from glm_kl0.determinism.tiled import install as install_tiled
 
         install_tiled(model, "attn")
-        install_tiled(model, "rest")
+        if cfg.sparse_output_layer:
+            install_tiled(model, "mlp")
+        else:
+            install_tiled(model, "rest")
         installed["tiled_linear"] = True
+
+    if cfg.sparse_output_layer:
+        from glm_kl0.determinism.sparse_output import install as install_sparse_output
+
+        install_sparse_output(model, tile=cfg.cache_tile)
+        installed["sparse_output_layer"] = True
 
     if cfg.tiled_mhc:
         from glm_kl0.determinism.mhc_tiles import install as install_mhc
@@ -108,7 +123,8 @@ def install_kl0(
     if cfg.response_only_logprob:
         from glm_kl0.determinism.resp_logprob import install as install_resp_lp
 
-        install_resp_lp()
+        install_resp_lp(use_triton=cfg.triton_det_logprob)
         installed["response_only_logprob"] = True
+        installed["triton_det_logprob"] = cfg.triton_det_logprob
 
     return installed
