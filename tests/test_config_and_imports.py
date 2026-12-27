@@ -15,6 +15,11 @@ class TestConfigAndIntegrity(unittest.TestCase):
         self.assertEqual(cfg.train_moe_pad, "floor")
         self.assertEqual(cfg.rollout_moe_pad, "active")
         self.assertTrue(cfg.response_only_logprob)
+        self.assertTrue(cfg.fast_mhc)
+        self.assertTrue(cfg.fast_dsa)
+        self.assertTrue(cfg.fast_moe_pad)
+        self.assertTrue(cfg.piecewise_graph_decode)
+        self.assertTrue(cfg.moe_mask_dummy)
 
     def test_env_overrides(self):
         env = {
@@ -24,6 +29,10 @@ class TestConfigAndIntegrity(unittest.TestCase):
             "EXPERT_ROWS": "4096",
             "RESP_ONLY_LP": "0",
             "CAUSAL_DIAG": "false",
+            "P2_OPT": "0",
+            "P2_GRAPH": "0",
+            "FAST_MOE_PAD": "0",
+            "MOE_MASK_DUMMY": "0",
         }
         with patch.dict(os.environ, env, clear=False):
             cfg = KL0Config.from_env()
@@ -33,6 +42,11 @@ class TestConfigAndIntegrity(unittest.TestCase):
         self.assertEqual(cfg.moe_capacity_rows, 4096)
         self.assertFalse(cfg.response_only_logprob)
         self.assertFalse(cfg.causal_kda)
+        self.assertFalse(cfg.fast_mhc)
+        self.assertFalse(cfg.fast_dsa)
+        self.assertFalse(cfg.piecewise_graph_decode)
+        self.assertFalse(cfg.fast_moe_pad)
+        self.assertFalse(cfg.moe_mask_dummy)
 
     def test_invalid_config_rejected(self):
         with self.assertRaises(ValueError):

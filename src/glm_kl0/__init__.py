@@ -65,10 +65,16 @@ def install_kl0(
         installed["causal_kda"] = str(target_dir)
 
     if cfg.stable_dsa_index:
-        from glm_kl0.ops.sparse_order import install as install_sparse_order
+        if cfg.fast_dsa:
+            from glm_kl0.ops.fast_dsa import install as install_fast_dsa
 
-        install_sparse_order()
-        installed["stable_dsa_index"] = True
+            install_fast_dsa()
+            installed["stable_dsa_index"] = "triton_fast_dsa"
+        else:
+            from glm_kl0.ops.sparse_order import install as install_sparse_order
+
+            install_sparse_order()
+            installed["stable_dsa_index"] = "sparse_order"
 
     if cfg.tiled_indexer:
         from glm_kl0.determinism.indexer_tiles import install as install_indexer_tiles
@@ -94,10 +100,16 @@ def install_kl0(
         installed["sparse_output_layer"] = True
 
     if cfg.tiled_mhc:
-        from glm_kl0.determinism.mhc_tiles import install as install_mhc
+        if cfg.fast_mhc:
+            from glm_kl0.determinism.fast_mhc import install as install_fast_mhc
 
-        install_mhc()
-        installed["tiled_mhc"] = True
+            install_fast_mhc()
+            installed["tiled_mhc"] = "triton_fast_mhc"
+        else:
+            from glm_kl0.determinism.mhc_tiles import install as install_mhc
+
+            install_mhc()
+            installed["tiled_mhc"] = "mhc_tiles"
 
     if cfg.tiled_router:
         from glm_kl0.determinism.router_tiles import install as install_router
@@ -106,7 +118,10 @@ def install_kl0(
         installed["tiled_router"] = True
 
     if cfg.moe_capacity_rows > 0:
-        from glm_kl0.determinism.fixed_moe import install as install_moe
+        if cfg.fast_moe_pad:
+            from glm_kl0.determinism.fast_moe_pad import install_fast as install_moe
+        else:
+            from glm_kl0.determinism.fixed_moe import install as install_moe
 
         install_moe(
             model,
@@ -118,6 +133,7 @@ def install_kl0(
             train=cfg.train_moe_pad,
             rollout=cfg.rollout_moe_pad,
             capacity=cfg.moe_capacity_rows,
+            fast_eval=cfg.fast_moe_pad,
         )
 
     if cfg.response_only_logprob:

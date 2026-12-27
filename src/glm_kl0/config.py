@@ -45,7 +45,14 @@ class KL0Config:
     # Training-side KL0 accelerators (P0 / P1 / Triton det_logprob).
     response_only_logprob: bool = True
     sparse_output_layer: bool = True
-    triton_det_logprob: bool = False
+    triton_det_logprob: bool = True
+
+    # P2 Rollout Decode Accelerators (Triton mHC / Triton DSA / Fast MoE Eval / Piecewise CUDA Graph).
+    fast_mhc: bool = True
+    fast_dsa: bool = True
+    fast_moe_pad: bool = True
+    piecewise_graph_decode: bool = True
+    moe_mask_dummy: bool = True
 
     # Dual-cache Megatron incremental rollout.
     cache_tile: int = 128
@@ -88,7 +95,12 @@ class KL0Config:
             moe_capacity_rows=int(os.getenv("EXPERT_ROWS", "2048")),
             response_only_logprob=_flag("RESP_ONLY_LP", True),
             sparse_output_layer=_flag("SPARSE_OUTPUT", True),
-            triton_det_logprob=_flag("DET_TRITON_LP", False),
+            triton_det_logprob=_flag("DET_TRITON_LP", True),
+            fast_mhc=_flag("P2_OPT", True),
+            fast_dsa=_flag("P2_OPT", True),
+            fast_moe_pad=_flag("FAST_MOE_PAD", True),
+            piecewise_graph_decode=_flag("P2_GRAPH", True),
+            moe_mask_dummy=_flag("MOE_MASK_DUMMY", True),
             cache_tile=int(os.getenv("TILE", "128")),
             compact_decode=_flag("FAST", True),
             reuse_kda_bounds=_flag("REUSE_BOUNDS", True),
