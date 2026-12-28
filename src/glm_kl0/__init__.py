@@ -4,9 +4,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from glm_kl0.config import KL0Config
+from glm_kl0.config import KL0Config, parse_bool_env
 
-__all__ = ["KL0Config", "install_kl0"]
+__all__ = ["KL0Config", "install_kl0", "parse_bool_env"]
 
 
 def install_kl0(
@@ -49,11 +49,18 @@ def install_kl0(
                 kwargs.setdefault("check_indices", cfg.check_dsa_indices)
                 return persistent(*args, **kwargs)
 
-            sparse_mla.sparse_mla_bwd = _persistent_bwd
+            new_kernel = _persistent_bwd
         else:
             from glm_kl0.ops.blocked_dsa import blocked
 
-            sparse_mla.sparse_mla_bwd = blocked
+            new_kernel = blocked
+
+        existing_bwd = getattr(sparse_mla, "sparse_mla_bwd", None)
+        rebind = getattr(existing_bwd, "_glm_kl0_rebind", None)
+        if callable(rebind):
+            rebind(new_kernel)
+        else:
+            sparse_mla.sparse_mla_bwd = new_kernel
         installed["dsa_backward"] = cfg.dsa_backward
 
     if cfg.causal_kda:

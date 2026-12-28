@@ -5,11 +5,19 @@ from dataclasses import dataclass
 import os
 
 
-def _flag(name: str, default: bool = False) -> bool:
+def parse_bool_env(name: str, default: bool = False) -> bool:
+    """Parse a boolean environment variable consistently across all entrypoints.
+
+    Treats "", "0", "false", "no", "off" (case-insensitive, whitespace-trimmed) as False,
+    any other non-empty value as True, and unset variables as `default`.
+    """
     raw = os.getenv(name)
     if raw is None:
         return default
     return raw.strip().lower() not in ("", "0", "false", "no", "off")
+
+
+_flag = parse_bool_env
 
 
 @dataclass(frozen=True)

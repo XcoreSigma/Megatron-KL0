@@ -7,6 +7,8 @@ from torch.nn import functional as F
 from fla.ops.kda.fused_recurrent import fused_recurrent_kda
 from slime_plugins.models.glm5_next import attention
 
+from glm_kl0.config import parse_bool_env
+
 BLOCK = 64
 
 
@@ -17,7 +19,7 @@ def _bounds(device, length):
 
 
 def boundaries(x):
-    if os.getenv("REUSE_BOUNDS", "1") == "1":
+    if parse_bool_env("REUSE_BOUNDS", True):
         return _bounds(x.device, x.size(1))
     return torch.tensor([0, x.size(1)], dtype=torch.int32, device=x.device)
 

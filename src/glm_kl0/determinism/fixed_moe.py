@@ -12,6 +12,8 @@ from typing import Sequence
 
 import torch
 
+from glm_kl0.config import parse_bool_env
+
 stats: list[tuple[bool, list[int], list[int]]] = []
 
 
@@ -80,12 +82,13 @@ def install(model, capacity: int, *, train_mode: str = "floor", eval_mode: str =
         counts = tokens_per_expert.tolist()
         assert max(counts) <= capacity, (counts, capacity)
         mode = os.getenv("TRAIN_PAD", train_mode) if self.training else os.getenv("MOE_PAD", eval_mode)
+        row_stats = parse_bool_env("ROW_STATS", False)
         if mode == "native":
-            if os.getenv("ROW_STATS"):
+            if row_stats:
                 stats.append((self.training, counts, counts))
             return forward(self, permuted_local_hidden_states, tokens_per_expert, permuted_probs, *args, **kwargs)
         sizes = compute_padded_sizes(counts, mode, capacity)
-        if os.getenv("ROW_STATS"):
+        if row_stats:
             stats.append((self.training, counts, sizes))
         if mode in ("active", "floor"):
             # Keep dispatch order. Empty experts stay at zero, no per-expert GPU launches.

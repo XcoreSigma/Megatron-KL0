@@ -5,16 +5,18 @@ import torch
 from glm_kl0.cache.compact_dsa import CompactDSA
 from glm_kl0.cache.dsa_cache import RolloutCache, bits_diff
 from glm_kl0.cache.kda_cache import KdaRollout
+from glm_kl0.config import parse_bool_env
 
 
 def sample_step(model, sample, prompt, seed, n, save, i, *, sm=None, data_iterator_cls=None, args=None):
     tile = int(os.getenv("TILE", "128"))
     model.eval()
-    if os.getenv("FAST") == "1":
-        assert tile == 128 and not os.getenv("KDA_MODE") and not os.getenv("FIXED")
+    compact = parse_bool_env("FAST", True)
+    if compact and os.getenv("FAST") is not None:
+        assert tile == 128 and not os.getenv("KDA_MODE") and not parse_bool_env("FIXED", False)
     if tile == 0:
         return sample(prompt, seed)
-    if i == 0 and os.getenv("PROBE"):
+    if i == 0 and parse_bool_env("PROBE", False):
         baseline = sample(prompt, seed)
         for size in (1, 16, 32, 64, 128):
             with RolloutCache(model, size, diagnose=True) as cache:
@@ -28,7 +30,7 @@ def sample_step(model, sample, prompt, seed, n, save, i, *, sm=None, data_iterat
             print("ALIGNMENT", size, diff, flush=True)
             diff["layers"] = cache.summary(len(prompt), n)
             save(f"probe{size}", diff)
-    diagnose = bool(os.getenv("CHECK_LAYERS"))
+    diagnose = parse_bool_env("CHECK_LAYERS", False)
     if os.getenv("KDA_MODE") == "off":
         with RolloutCache(model, tile, diagnose=diagnose) as cache:
             got = sample(prompt, seed)
@@ -37,7 +39,6 @@ def sample_step(model, sample, prompt, seed, n, save, i, *, sm=None, data_iterat
             dict(tile=tile, prompt=len(prompt), generated=n, layers=cache.summary(len(prompt), n)),
         )
         return got
-    compact = os.getenv("FAST", "1") == "1"
     dsa = CompactDSA if compact else RolloutCache
     with dsa(model, tile, diagnose=diagnose) as cache, KdaRollout(model, tile, diagnose, compact) as kda:
         got = sample(prompt, seed)
@@ -53,7 +54,7 @@ def sample_step(model, sample, prompt, seed, n, save, i, *, sm=None, data_iterat
         assert stats["prefill"] == len(prompt) and stats["decode"] == n - 1
         assert stats["max_rows"] <= 64 and stats["committed"] == (len(prompt) + n - 1) // 64
         assert stats["checked"] == n * int(diagnose)
-    if os.getenv("SHADOW"):
+    if parse_bool_env("SHADOW", False):
         assert sm is not None and data_iterator_cls is not None and args is not None
         with torch.no_grad():
             result["shadow"] = shadow_check(model, got, n, sm=sm, data_iterator_cls=data_iterator_cls, args=args)

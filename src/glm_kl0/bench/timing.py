@@ -9,12 +9,19 @@ import os
 import re
 import time
 
-import torch
-import torch.distributed as dist
-
-from glm_kl0.cache.compact_dsa import CompactDSA
-from glm_kl0.cache.kda_cache import KdaRollout
+from glm_kl0.config import parse_bool_env
 from glm_kl0.runtime.dist_setup import RuntimeContext
+
+
+PROFILE_FORBIDDEN_FLAGS = ("ROW_STATS", "AUDIT", "CHECK_LAYERS", "SHADOW", "FIXED")
+
+
+def check_profile_env() -> None:
+    active = [k for k in PROFILE_FORBIDDEN_FLAGS if parse_bool_env(k, False)]
+    if active:
+        raise AssertionError(
+            f"Profiling requires diagnostic/audit flags to be disabled, but active: {', '.join(active)}"
+        )
 
 
 class Trace:
@@ -27,6 +34,8 @@ class Trace:
         self.stream = None
 
     def begin(self):
+        import torch
+
         self.events = []
         self.ranges = []
         self.shapes = {}
@@ -36,6 +45,8 @@ class Trace:
         self.mark()
 
     def mark(self):
+        import torch
+
         e = torch.cuda.Event(enable_timing=True)
         e.record(self.stream)
         self.events.append(e)
@@ -71,6 +82,8 @@ class Trace:
 
         @functools.wraps(orig)
         def measured(*args, **kwargs):
+            import torch
+
             if not self.enabled:
                 return orig(*args, **kwargs)
             tag = label
@@ -90,6 +103,8 @@ class Trace:
 
         @functools.wraps(original)
         def measured(*args, **kwargs):
+            import torch
+
             if not self.enabled:
                 return original(*args, **kwargs)
             prefix = "re." if key in self.seen else "fw."
@@ -119,6 +134,7 @@ class Trace:
         module.forward = measured
 
     def install(self, ctx: RuntimeContext):
+        import torch.distributed as dist
         from megatron.core.pipeline_parallel import schedules
         from slime.backends.megatron_utils import loss as loss_module
         from slime_plugins.models.glm5_next import attention
@@ -174,7 +190,11 @@ class Trace:
 
 
 def run_profile(ctx: RuntimeContext, sample, make_batch, prompts, n: int):
-    assert not any(os.getenv(k) for k in ("ROW_STATS", "AUDIT", "CHECK_LAYERS", "SHADOW", "FIXED"))
+    check_profile_env()
+    import torch
+    import torch.distributed as dist
+    from glm_kl0.cache.compact_dsa import CompactDSA
+    from glm_kl0.cache.kda_cache import KdaRollout
     tr = Trace()
     tr.install(ctx)
     rows = []

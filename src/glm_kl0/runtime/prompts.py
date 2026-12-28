@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 
+from glm_kl0.config import parse_bool_env
+
 
 def build_natural_prompts(tok, rank: int, steps: int, save, *, world_size: int = 4, data_path: str | None = None):
     lengths = (2043, 2051, 2165, 2177)
@@ -20,7 +22,10 @@ def build_natural_prompts(tok, rank: int, steps: int, save, *, world_size: int =
                     continue
                 assert len(window) == 48
                 texts = [json.loads(line)["prompt"][0]["content"] for line in window]
-                count = lengths[(rank + (step // 4 if os.getenv("BENCH") or os.getenv("MIRROR") else step)) % 4]
+                count = lengths[
+                    (rank + (step // 4 if (parse_bool_env("BENCH", False) or parse_bool_env("MIRROR", False)) else step))
+                    % 4
+                ]
                 seq = tok.tokenize("\n\n".join(texts))
                 assert len(seq) >= count
                 rows.append(seq[:count])

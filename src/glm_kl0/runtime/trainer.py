@@ -6,10 +6,10 @@ import os
 import torch
 import torch.distributed as dist
 
-from glm_kl0 import KL0Config, install_kl0
+from glm_kl0 import KL0Config, install_kl0, parse_bool_env
 from glm_kl0.cache.sampling import sample_step
 from glm_kl0.determinism import dynamic_rows, fixed_moe
-from glm_kl0.runtime.dist_setup import init_runtime
+from glm_kl0.runtime.dist_setup import attach_dsa_bwd_observer, init_runtime
 from glm_kl0.runtime.flex_rollout import run_flex_step
 from glm_kl0.runtime.prompts import build_natural_prompts
 
@@ -20,21 +20,25 @@ def main():
     from slime.utils.ppo_utils import calculate_log_probs_and_entropy
 
     cfg = KL0Config.from_env()
-    ctx = init_runtime(dsa_backend=cfg.dsa_backward)
+    ctx = init_runtime(dsa_backend=cfg.dsa_backward, install_dsa_bwd=False)
     a, m, opt, sched, models, sm = ctx.args, ctx.model, ctx.optimizer, ctx.scheduler, ctx.models, ctx.sm
     assert a.rollout_temperature == 1 and a.tensor_model_parallel_size == 1
 
     install_kl0(m, cfg, kda_cache_dir=ctx.run_dir / f"kda{ctx.rank}")
+    attach_dsa_bwd_observer(ctx)
 
     n = int(os.getenv("N", "16"))
     steps = int(os.getenv("STEPS", "4"))
+    audit = parse_bool_env("AUDIT", False)
+    row_stats = parse_bool_env("ROW_STATS", False)
     tok = ctx.get_tokenizer()
-    if os.getenv("NATURAL"):
+    if parse_bool_env("NATURAL", False):
         prompts = build_natural_prompts(tok, ctx.rank, steps, ctx.save, world_size=ctx.world_size)
     else:
         prompts = [tok.tokenize(json.loads(s)["prompt"][0]["content"])[:80] for s in open(a.prompt_data)]
-        if os.getenv("PROMPT_LIMIT"):
-            length = int(os.environ["PROMPT_LIMIT"])
+        raw_limit = os.getenv("PROMPT_LIMIT", "").strip()
+        if raw_limit and int(raw_limit) > 0:
+            length = int(raw_limit)
             assert 0 < length <= a.seq_length - n
             prompts = [(p * ((length + len(p) - 1) // len(p)))[:length] for p in prompts]
 
@@ -107,7 +111,7 @@ def main():
             return tokens, torch.stack(logp), None
         return tokens, torch.tensor(logp, device="cuda"), torch.stack(rows)
 
-    if os.getenv("MATCH_ROWS"):
+    if parse_bool_env("MATCH_ROWS", False):
         dynamic_rows.install(m)
         raw_sample = sample
 
@@ -116,7 +120,7 @@ def main():
                 return raw_sample(prompt, seed, marks, forced, count)
 
     captured = {}
-    if os.getenv("AUDIT"):
+    if audit:
         orig_step = opt.step
 
         def before_update(*args, **kw):
@@ -158,7 +162,7 @@ def main():
             backward_calls=len(ctx.dsa_bwd_calls),
             padded_lengths=ctx.dsa_bwd_calls.copy(),
         )
-        if os.getenv("AUDIT"):
+        if audit:
             train_lp = torch.cat(captured["logp"])
             assert train_lp.shape == sampled.shape == (resp_len,)
             delta = train_lp - sampled
@@ -186,16 +190,16 @@ def main():
                 loss={k: float(v) for k, v in loss.items()},
             )
         ctx.save(f"kl{i}", result)
-        if os.getenv("ROW_STATS"):
+        if row_stats:
             ctx.save(f"rows{i}", fixed_moe.stats)
             fixed_moe.stats.clear()
         print("KL_TEST", ctx.rank, i, {k: v for k, v in result.items() if not isinstance(v, (list, dict))}, flush=True)
 
-    if os.getenv("BENCH"):
+    if parse_bool_env("BENCH", False):
         from glm_kl0.bench.timing import run_profile
 
         run_profile(ctx, sample, make_batch, prompts, n)
-    elif os.getenv("FLEX"):
+    elif parse_bool_env("FLEX", False):
         for i in range(steps):
             got = run_flex_step(ctx, i, prompts[i], sample, make_batch)
             train_and_verify(i, *got)

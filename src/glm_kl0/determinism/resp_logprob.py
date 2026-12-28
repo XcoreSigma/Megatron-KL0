@@ -87,7 +87,9 @@ def install(*, use_triton: bool | None = None):
     install_all_reduce_skip()
 
     if use_triton is None:
-        use_triton = os.getenv("DET_TRITON_LP", "0") == "1"
+        from glm_kl0.config import parse_bool_env
+
+        use_triton = parse_bool_env("DET_TRITON_LP", False)
 
     triton_fn = None
     if use_triton:

@@ -6,6 +6,7 @@ import torch
 import torch.distributed as dist
 
 from glm_kl0.cache.sampling import sample_step
+from glm_kl0.config import parse_bool_env
 from glm_kl0.runtime.dist_setup import RuntimeContext
 
 
@@ -78,7 +79,7 @@ def run_flex_step(ctx: RuntimeContext, step: int, prompt, sample, make_batch, bu
 
     main, info = one(ctx.rank, "")
     original = _gather(info, ctx.world_size)
-    if os.getenv("REORDER"):
+    if parse_bool_env("REORDER", False):
         dst = (ctx.rank + 1 + step) % ctx.world_size
         _, other = one(dst, "moved")
         assert original[dst] == other, (original[dst], other)

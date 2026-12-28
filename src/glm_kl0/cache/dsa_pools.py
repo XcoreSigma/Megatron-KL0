@@ -3,6 +3,7 @@ import os
 import torch
 
 from glm_kl0.cache.dsa_cache import bits_diff, pooled_indexer_topk
+from glm_kl0.config import parse_bool_env
 
 
 def select(cache, p, end, capacity):
@@ -26,7 +27,7 @@ def select(cache, p, end, capacity):
             cache.data["pool"] = buf
         cache.data["pool"][done:count].copy_(new)
         cache.record["pools"] = count
-    if os.getenv("STABLE_IX", "1") not in ("", "0", "false", "False"):
+    if parse_bool_env("STABLE_IX", True):
         from glm_kl0.ops.sparse_order import indices
 
         keys = cache.data["pool"][:count] if count else k[:0]
@@ -44,7 +45,7 @@ def select(cache, p, end, capacity):
             out[0, 0, : keep * size] = (selected.unsqueeze(-1) * size + offsets).flatten()
         if tail:
             out[0, 0, top : top + tail] = count * size + offsets[:tail]
-    if os.getenv("CHECK_POOLS"):
+    if parse_bool_env("CHECK_POOLS", False):
         other = pooled_indexer_topk(
             p["iq"][:1],
             k,

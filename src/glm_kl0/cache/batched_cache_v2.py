@@ -532,7 +532,9 @@ class BatchedDualRolloutV2:
             if name.endswith(".mlp") and hasattr(mod, "route") and hasattr(mod, "token_dispatcher")
         ]
         self._orig_routes = []
-        self._mask_dummy = (os.getenv("MOE_MASK_DUMMY", "0") == "1") if mask_dummy is None else mask_dummy
+        from glm_kl0.config import parse_bool_env
+
+        self._mask_dummy = parse_bool_env("MOE_MASK_DUMMY", False) if mask_dummy is None else mask_dummy
         self._in_decode = False
         assert len(self.kda_layers) >= 1 and len(self.dsa_layers) >= 1
 
