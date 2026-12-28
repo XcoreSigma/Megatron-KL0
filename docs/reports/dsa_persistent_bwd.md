@@ -29,10 +29,10 @@ BF16，64 个 Q 头，一个 KV 组，512+64 维，2112 索引槽。第 3、7 �
 - 相同 1152 MiB 工作区预算和 128 个有效 CTA 时，新版 26.21 ms，旧分块 62.34 ms。预算压至 512 MiB 时，仅容纳 56 个 CTA，新版 54.27 ms，旧分块 107.68 ms。此时新版新增峰值 807.53 MiB，耗时略高于原版 Atomic。
 - 固定 132 个 CTA 时，128、256、512 线程的 Persistent 分别为 60.10、29.52、25.55 ms。旧分块调整为同样的 132 行宽和 512 线程后需 40.53 ms，Persistent 仍快 1.59 倍。旧分块 256 线程对照更快，38.09 ms，相对这档 Persistent 快 1.49 倍。
 - 在开启跳空和有效列屏蔽的 Atomic 对照中，256 线程为 14.67 ms，512 线程 17.62 ms，二者都快于确定性方案，也都无法重复得到相同字节。与原始 Atomic 相比的 2.03 倍收益包含跳空和线程数等因素。
-- [独立 profiler 记录](results/persistent/test01/profile.json) 中，分块 1152 的主计算和归约分别启动 32 次，Persistent 各 1 次。含校验和辅助操作的 GPU kernel 事件合计从 154 降到 29，另各有 2 次 memset 和 3 次 memcpy。相同 512 线程下，旧分块主计算累计约 19.69 ms，归约 10.87 ms，其他 kernel 9.53 ms。新版对应约 23.66、0.35、1.40 ms。局部读改写增加了主计算耗时，收益集中在减少反复归约和辅助操作。单次 profiler 数据只用于归因，不参与基准中位数。
+- 独立 profiler 记录 (`results/persistent/test01/profile.json`) 中，分块 1152 的主计算和归约分别启动 32 次，Persistent 各 1 次。含校验和辅助操作的 GPU kernel 事件合计从 154 降到 29，另各有 2 次 memset 和 3 次 memcpy。相同 512 线程下，旧分块主计算累计约 19.69 ms，归约 10.87 ms，其他 kernel 9.53 ms。新版对应约 23.66、0.35、1.40 ms。局部读改写增加了主计算耗时，收益集中在减少反复归约和辅助操作。单次 profiler 数据只用于归因，不参与基准中位数。
 
 ## CTA 数量选择
 
 512 线程、每档 9 轮随机交错的独立扫描。4096 时 108、128、131、132、133、264 和 396 个 CTA 依次为 29.94、26.09、25.57、25.48、41.63、26.30 和 27.28 ms。132 为本次扫描最低，131 也很接近。Profiler 记录每 CTA 使用 180 KiB 共享内存，512 线程时每线程 128 寄存器。133 档突增与多出一波末尾工作相符。1024 最低也是 132。两组 256 的扫描最低均在 160，但相邻档差距小，不据此在运行中切换，避免改变累加顺序。
 
-[实现与复现](PERSISTENT.md) · [正式数据 CSV](results/persistent/test01/comparison.csv) · [CTA 扫描 CSV](results/persistent/test01/cta_sweep.csv) · [测试记录](results/persistent/test01.log) · [跨进程验证](results/persistent/test01/verify.log) · [代码指纹](results/persistent/test01/code.sha256) · [Profiler 指纹](results/persistent/profile.sha256)
+实现与复现 (`PERSISTENT.md`) · 正式数据 CSV (`results/persistent/test01/comparison.csv`) · CTA 扫描 CSV (`results/persistent/test01/cta_sweep.csv`) · 测试记录 (`results/persistent/test01.log`) · 跨进程验证 (`results/persistent/test01/verify.log`) · 代码指纹 (`results/persistent/test01/code.sha256`) · Profiler 指纹 (`results/persistent/profile.sha256`)

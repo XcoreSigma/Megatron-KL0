@@ -125,6 +125,21 @@ class TestConfigAndIntegrity(unittest.TestCase):
             missing = sorted(used - imports)
             self.assertEqual(missing, [], f"{path} references {missing} without importing them")
 
+    def test_markdown_local_links_valid(self):
+        import re
+
+        repo_root = Path(__file__).resolve().parent.parent
+        link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+        broken = []
+        for md in sorted(repo_root.rglob("*.md")):
+            for match in link_re.finditer(md.read_text()):
+                href = match.group(1).split("#")[0].strip()
+                if not href or href.startswith(("http://", "https://", "mailto:")):
+                    continue
+                if not (md.parent / href).resolve().exists():
+                    broken.append((str(md.relative_to(repo_root)), href))
+        self.assertEqual(broken, [], f"Broken markdown links found: {broken}")
+
 
 if __name__ == "__main__":
     unittest.main()

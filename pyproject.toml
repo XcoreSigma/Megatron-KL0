@@ -7,6 +7,7 @@ name = "glm-kl0"
 version = "0.1.0"
 description = "Single-framework Megatron strict KL0, deterministic backward, and dual-cache rollout for GLM-5.3-Flash"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = []
 

@@ -1,6 +1,6 @@
 # 训练端剩余耗时剖析与 KL0 性能开销实测 · 2026-12-27
 
-2026-12-27（北京时间），H200-006（`zjk04-h200-node006`）容器 `cl-dsa-kv-20261225-1556`，GPU 4–7（0–3 卡及宿主机常驻服务全程 0% 利用率）。沿用 4 层真实 HF 权重（288 专家、BF16、EP4、TP/PP/CP=1）、固定优势、16 步（前 4 步预热，后 12 步统计）DAPO 约 2K 提示 + 16 token 回复负载。未改动历史目录 `/local/train-rows-20261226-0906` 及上游 Megatron/slime 仓库。
+2026-12-27（北京时间），4×H200 节点容器 `cl-dsa-kv-20261225-1556`，GPU 4–7（0–3 卡及宿主机常驻服务全程 0% 利用率）。沿用 4 层真实 HF 权重（288 专家、BF16、EP4、TP/PP/CP=1）、固定优势、16 步（前 4 步预热，后 12 步统计）DAPO 约 2K 提示 + 16 token 回复负载。未改动历史目录 `/local/train-rows-20261226-0906` 及上游 Megatron/slime 仓库。
 
 **核心结论**
 1. **剩余 ~2.48 s 的真实构成**：`output_layer` 实际输出 `[2176, 1, 154880]` / `[2304, 1, 154880]`，`loss_logits` 实际输入 `[1, 2176, 154880]` / `[1, 2304, 154880]`（整段 prompt+padding+response 全量送入 `slime` 的 `get_log_probs_and_entropy`）。由于 KL0 启用了 `LP_CHUNK=1`，`_ChunkedLogProbEntropy` 在前向与反向各逐行循环 2,176/2,304 次，且 TP=1 时 `_maybe_all_reduce` 未跳过单卡 `dist.all_reduce`，单步触发 **15,232 次冗余 `all_reduce`**（前向 `2176×4=8704` + 反向 `2176×3=6528`；全步仅 4 次真实 `all_reduce`）与 **12.9 万–13.6 万次 CUDA kernel 发射**。在 `trace`（`DETAIL=cpu`）最慢 rank 上，`logprob`（893.79 ms）+ `bw.schedule`（1,018.89 ms，绝大部分为逐行 logprob 反向重算）+ `comm.all_reduce`（542.06 ms）三项合计 **2,454.73 ms（占 traced 总时长 80.84%）**；CUPTI 实测最慢 rank 全部 CUDA kernel 总执行时长仅 **640.37 ms**，其余约 1.9 s 为 Python/c10d/autograd 调度开销。
@@ -13,8 +13,8 @@
 
 - 登录方式：经集群跳板机严格主机密钥校验登录 H200-006 计算节点。
 - 容器恢复：检查宿主机 8 卡空闲（常驻编码服务每卡 4,570–5,654 MiB、0% 利用率）、`docker top cl-dsa-kv-20261225-1556` 仅含 `sleep` 且 `AutoRemove=false`；因容器内出现既有 NVML 报错，执行 `docker restart -t 2 cl-dsa-kv-20261225-1556` 恢复 8 卡（`torch.cuda.device_count() == 8`，CUPTI 可用），`/local/train-rows-20261226-0906` 的 `records.sha256`、`deps.sha256` 和 `floor-source/sources.sha256` 校验通过。
-- 实测 1 远端目录：`/local/train-profile-20261227`，本地归档：[results/](results/)。
-- 实测 2 远端目录：`/local/kl0-cost-20261227`，本地脚本与归档：[kl0-cost/](kl0-cost/)、[kl0-cost/results/](kl0-cost/results/)。
+- 实测 1 远端目录：`/local/train-profile-20261227`，本地归档：`results/`。
+- 实测 2 远端目录：`/local/kl0-cost-20261227`，本地脚本与归档：`kl0-cost/`、`kl0-cost/results/`。
 - 实验结束后复查宿主机 8 卡显存恢复基线（4,570–5,654 MiB、0% 利用率），容器内仅余 `sleep`。
 
 ---
@@ -30,7 +30,7 @@ bash monitor.sh trace &    GPUS=4,5,6,7 PORT=39721 DETAIL=cpu  bash profile.sh t
 bash monitor.sh tracegpu & GPUS=4,5,6,7 PORT=39722 DETAIL=both bash profile.sh tracegpu
 ```
 
-- 归档校验：[trace.sha256](results/trace.sha256)、[tracegpu.sha256](results/tracegpu.sha256) 及对应 `-source/sources.sha256` 均通过。
+- 归档校验：`results/trace.sha256`、`results/tracegpu.sha256` 及对应 `-source/sources.sha256` 均通过。
 - 数值回归：本机执行 `python3 verify_trace.py results/trace` 与 `python3 verify_trace.py results/tracegpu`，均通过全部 **64 个 rank-step** 的输入、初始 HF 权重、采样 token、FP32 logprob 与梯度范数校验（对照 `../train-rows/results/floor`）。
 - 计时口径：去前 4 步预热，后 12 步中 6 步关闭事件（`plain`）、6 步开启区间记录（`traced`）：
   - `trace`（`DETAIL=cpu`，无 CUPTI 残留开销）：`plain` 中位数 **2,517.40 ms**（均值 2,571.10 ms），`traced` 中位数 **2,986.37 ms**（均值 3,060.97 ms，约 469 ms 为 15,317–16,213 对 CUDA 事件的记录开销），峰值显存 **55.23 GiB**。
@@ -41,7 +41,7 @@ bash monitor.sh tracegpu & GPUS=4,5,6,7 PORT=39722 DETAIL=both bash profile.sh t
 - `output_layer` 输出形状：`[2176, 1, 154880]`（序列补齐 2,176）或 `[2304, 1, 154880]`（序列补齐 2,304）。
 - `loss_logits` 传入 `get_log_probs_and_entropy` 形状：`[1, 2176, 154880]` 或 `[1, 2304, 154880]`。
 
-完整明细见 [trace_breakdown.csv](results/trace_breakdown.csv) 与 [trace_ranks.csv](results/trace_ranks.csv)。
+完整明细见 [trace_breakdown.csv](trace_breakdown.csv) 与 `results/trace_ranks.csv`。
 
 | 阶段 / 细分区间 | 归属阶段 | 均值 (ms) | 中位数 (ms) | 占 traced 比例 | 说明 |
 |---|---|---:|---:|---:|---|
@@ -79,11 +79,11 @@ bash monitor.sh tracegpu & GPUS=4,5,6,7 PORT=39722 DETAIL=both bash profile.sh t
 - **严格同输入**：在 `/local/kl0-cost-20261227` 中，全部 16 组配置均直接加载 `train-rows/floor/{0..3}-kl{0..15}.json` 中完全相同的 64 条 rollout token 序列（校验 `tokens_sha256` 与 4-rank 初始 HF 参数摘要 16/16 组全同），避免采样分叉引入序列长度或路由差异。
 - **计时口径**：关闭事件插桩、诊断哈希和全词表比对；每步执行 `dist.barrier(); torch.cuda.synchronize()` 后记时 `sm.train_one_step` 至 `torch.cuda.synchronize()`；去掉前 4 步预热，按后 12 步每步最慢 rank 统计均值、中位数与峰值显存（`max_memory_allocated`）。
 - **原生基线配置（`native_base`）**：`DET_MODE=0`（移除 `--deterministic-mode`，`NVTE_ALLOW_NONDETERMINISTIC_ALGO=1`，取消 `CUBLAS_WORKSPACE_CONFIG` / `CUDA_DEVICE_MAX_CONNECTIONS` / `NCCL_ALGO` / `NCCL_NVLS_ENABLE`，恢复 `allow_bf16_reduced_precision_reduction=True`；保留单机 `--network none` 所需的 `NCCL_IB_DISABLE=1`、`NCCL_SOCKET_IFNAME=lo`、`GLOO_SOCKET_IFNAME=lo`、`NCCL_CUMEM_ENABLE=0`）、`LP_CHUNK=256`、`CAUSAL_DIAG=0`（原生 FLA `safe_gate=True`）、关闭 `TILED`/`MHC_TILES`/`ROUTER_TILES`/`STABLE_IX`、`TRAIN_PAD=native`（原生 `TEGroupedMLP`，无补齐）、`DSA_BACKEND=atomic`（原生 TileLang 算子）。
-- **失败记录保留**：首版 `kl0_resp_lp1` 因 `resp_logprob.py` 漏返 `(torch.empty((0,)), res)` 首项空张量退出，原始日志保留在 [kl0_resp_lp1.log](kl0-cost/results/kl0_resp_lp1.log)，修正后使用新作业名 `kl0_resp_lp1_v2` 完成。
+- **失败记录保留**：首版 `kl0_resp_lp1` 因 `resp_logprob.py` 漏返 `(torch.empty((0,)), res)` 首项空张量退出，原始日志保留在 `kl0-cost/results/kl0_resp_lp1.log`，修正后使用新作业名 `kl0_resp_lp1_v2` 完成。
 
 ### 16 组实测汇总（GPU 4–7，后 12 步最慢 rank）
 
-完整逐运行汇总见 [summary.csv](kl0-cost/results/summary.csv)，逐步数据见 [steps.csv](kl0-cost/results/steps.csv)，归档校验清单见 [records.sha256](kl0-cost/results/records.sha256)（全部通过；全部 16 组 `gpu.log` 中 0–3 卡最高利用率均为 0.0%）。
+完整逐运行汇总见 [summary.csv](kl0_cost_summary.csv)，逐步数据见 `kl0-cost/results/steps.csv`，归档校验清单见 `kl0-cost/results/records.sha256`（全部通过；全部 16 组 `gpu.log` 中 0–3 卡最高利用率均为 0.0%）。
 
 | 作业名 | 配置说明 | 均值 (ms) | 中位数 (ms) | 相对原生中位差 (ms) | 倍率 (中位) | 峰值显存 (GiB) | `grad_norm` 逐位一致 |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -130,4 +130,4 @@ bash monitor.sh tracegpu & GPUS=4,5,6,7 PORT=39722 DETAIL=both bash profile.sh t
 
 ## 附：2026-12-26 历史离线复核记录（保留）
 
-2026-12-26 离线复核 `/local/train-rows-20261226-0906` 的 `ab.log` / `ba.log`（[steps.csv](results/steps.csv)、[history.csv](results/history.csv)、[head_estimate.csv](results/head_estimate.csv)）：256 行下限 12 步均值 2,546.09 ms，专家 18.39 ms（0.72%），优化器 51.75 ms（2.03%），其余估算 2,475.96 ms（97.25%）。上述估算现已由本轮实测 1 与实测 2 完整归因。
+2026-12-26 离线复核 `/local/train-rows-20261226-0906` 的 `ab.log` / `ba.log`（`results/steps.csv`、`results/history.csv`、`results/head_estimate.csv`）：256 行下限 12 步均值 2,546.09 ms，专家 18.39 ms（0.72%），优化器 51.75 ms（2.03%），其余估算 2,475.96 ms（97.25%）。上述估算现已由本轮实测 1 与实测 2 完整归因。

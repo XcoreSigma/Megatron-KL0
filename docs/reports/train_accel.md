@@ -1,7 +1,7 @@
 # Stage 6 — 训练端 KL0 加速（P0 / P1 / Triton `det_logprob` / `INDEXER_TILES`）实验报告
 
 - **日期**：2026-12-27
-- **节点 / 容器**：`zjk04-h200-node006`（`cl-dsa-kv-20261225-1556`，镜像 `slime:h200-local`，4×H200 EP4 TP1 PP1 CP1）
+- **节点 / 容器**：`H200-node`（`cl-dsa-kv-20261225-1556`，镜像 `slime:h200-local`，4×H200 EP4 TP1 PP1 CP1）
 - **模型配置**：4-layer 实权重 `GLM-5.3-Flash`（3×KDA + 1×DSA，288 experts，vocab `154880`，`bf16` 训练，HF 权重来自 `/local/train-rows-20261226-0906/hf`）
 - **远端日志目录**：`/local/train-accel-20261227/`（本地归档于 `results/`）
 
@@ -9,15 +9,15 @@
 
 ## 1. 核心优化项
 
-1. **P0（[resp_logprob.py](../resp_logprob.py)）**：
+1. **P0（[resp_logprob.py](../../src/glm_kl0/determinism/resp_logprob.py)）**：
    - 将 `slime.backends.megatron_utils.loss.get_log_probs_and_entropy` 替换为**仅计算 active response rows**，跳过 prompt 与 padding 行（2K+16 场景下将 logprob 计算行数从 ~2,176 降到 16）。
    - 对 `slime.utils.ppo_utils._maybe_all_reduce` 在 `TP=1` 下跳过无意义 `dist.all_reduce` host-dispatch 开销。
-2. **P1（[sparse_output.py](../sparse_output.py)）**：
+2. **P1（[sparse_output.py](../../src/glm_kl0/determinism/sparse_output.py)）**：
    - Hook `sm.get_batch` 与 `output_layer.forward`，在训练前向/反向中只执行覆盖 response logit 行 `[offset + total_len - resp_len - 1, offset + total_len - 1)` 的 128-row active tiles；对 2K+16 跳过 **91.4%（1,024 / 1,120）** tiles，对 2K+512 跳过 **77.4%（1,040 / 1,344）** tiles。
    - Eval / `CP>1` 自动透明退化为 dense 128-row tiling，无侵入修改上游代码。
-3. **P0+ Triton `det_logprob`（[det_logprob.py](../det_logprob.py)）**：
+3. **P0+ Triton `det_logprob`（[det_logprob.py](../../src/glm_kl0/determinism/det_logprob.py)）**：
    - Batch-size-invariant 逐行固定 `BLOCK_V=4096` 归约树 Triton 前/反向核函数（1 次 launch 完成任意行数 `N`），消除 `LP_CHUNK=1` 在长回复（`R=512`）下的 `O(R)` Python/CUDA launch 开销，同时保持 `N=1`（采样）与 `N=512`（训练）逐比特一致。
-4. **长回复 KL0 尾差根因修复 `INDEXER_TILES`（[indexer_tiles.py](../indexer_tiles.py)）**：
+4. **长回复 KL0 尾差根因修复 `INDEXER_TILES`（[indexer_tiles.py](../../src/glm_kl0/determinism/indexer_tiles.py)）**：
    - 发现 `PooledIndexer.forward` 与 `dsa_cache.project` 直接调用 `F.linear(x.float(), self.weights_proj.weight.float())` 与 `F.linear(x, index_kpool_compress_gate)`，绕过了 `tiled.install(model, "attn")` 对 `nn.Linear.forward` 的 128-row 分块。
    - 当回复拉长（`R=512/1024`，总长跨过 2,560 行）时，FP32 `weights_proj` 在不同 M 下的 1-ULP 差异会偶发翻转 `pooled_indexer_topk` 的临界 tie，造成约 `1/2048` 孤立单点偏差。
    - 改为 128-row 固定分块后，所有单序与批量长回复（`R=512/1024, B=4..64`）全部达成 **100% 严零差**。

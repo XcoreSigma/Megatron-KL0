@@ -1,6 +1,6 @@
 # glm-kl0
 
-Single-framework Megatron strict **KL0** (bit-exact train-inference alignment), **deterministic backward**, and **dual-cache incremental rollout** for **GLM-5.3-Flash** (KDA + DSA + MoE) on H200.
+Single-framework Megatron strict **KL0** (bit-exact train-inference alignment), **deterministic backward**, and **dual-cache / piecewise CUDA-graphed incremental rollout** for **GLM-5.3-Flash** (KDA + DSA + MoE) on H200.
 
 All operator patches and KL0 guards are implemented as standalone, non-invasive Python modules mounted at runtime — no upstream modifications to Megatron-LM, `slime`, FLA, or TileLang source trees are required.
 
@@ -12,16 +12,17 @@ All operator patches and KL0 guards are implemented as standalone, non-invasive 
 | **Backward Determinism** | **64 / 64** per-rank training records bit-exact (main grads, updated params, Adam state) across independent runs & P0+P1 vs `floor` 16-step full audit | [train_rows.md](docs/reports/train_rows.md), [train_accel.md](docs/reports/train_accel.md) |
 | **Variable-Length & Rank Swap** | 12 staggered requests (prompt 2,043–2,177, response 9–32), **243 / 243** KL0, 12/12 rank-swapped replays identical | [train_rows.md](docs/reports/train_rows.md) |
 | **DSA Persistent CTA Backward** | 4096 synthetic input: **25.55 ms** vs. native nondeterministic Atomic **51.86 ms** (**~2× faster**, bit-exact repeatable) | [dsa_persistent_bwd.md](docs/reports/dsa_persistent_bwd.md) |
-| **P2-b Piecewise CUDA Graph Rollout** | Triton fused mHC (6.5×) + Triton IEEE DSA indexer (52×) + batched TileLang SparseMLA (21.5×) + 6-segment body graphs + per-offset KDA graphs: `R=512, B=64` rollout **28.45 s → 4.94 s** (**5.76×**, `6,629.5 tok/s`); full 128-row tile `R=512, B=512` reaches **16,571.4 tok/s** rollout (**34,166 tok/s** decode) at **62.77 GiB** VRAM with **0/1,079,424** KL0 diffs | [e2e_bench.md](docs/reports/e2e_bench.md) |
+| **P2-b Piecewise CUDA Graph Rollout** | Triton fused mHC (6.5×) + Triton IEEE DSA indexer (52×) + batched TileLang SparseMLA (21.5×) + 6-segment body graphs + per-offset KDA graphs: `R=512, B=64` rollout **28.45 s → 4.90 s** (**5.8×**, `6,686 tok/s`); full 128-row tile `R=512, B=512` reaches **16,571.4 tok/s** rollout (**34,166 tok/s** decode) at **62.77 GiB** VRAM with **0/1,079,424** KL0 diffs | [e2e_bench.md](docs/reports/e2e_bench.md) |
 | **Train-Side P0 + P1 + Triton** | **2K+16**: `2,472.4 → 391.6 ms` (**6.31×**, P0+P1 100% bit-exact vs `floor`, 91.4% `output_layer` tiles skipped; **379.5 ms / 1.21× native** with Triton `det_logprob`). **2K+512**: `790.6 → 405.2 ms` (**1.95×**, **1.21× native**) | [train_accel.md](docs/reports/train_accel.md) |
-| **E2E vs Megatron + SGLang 0.5.21** | On 4×H200 (`R=512, B=64`): P2-b Shared Megatron KL0 **9.90 s** (`3,311.3 tok/s`) **beats** Megatron + SGLang `TP=4 --det` (`11.67 s`, `2,808.3 tok/s`, 0-sync) by **1.18× E2E / 1.65× Rollout** across all `B=4..64` cases while delivering strict KL=0; gap vs non-det FP8 SGLang `TP=4` (`5.81 s`, 0-sync) shrinks from **5.78× → 1.70×**; full-tile `B=512` reaches **4,776.1 tok/s E2E** (rollout only 28.8% of step) | [e2e_bench.md](docs/reports/e2e_bench.md) |
+| **E2E vs Megatron + SGLang 0.5.21** | On 4×H200 (`R=512, B=64`): P2-b Shared Megatron KL0 **9.83–9.90 s** (`3,311–3,334 tok/s`) **beats** Megatron + SGLang `TP=4 --det` (`11.67 s`, `2,808.3 tok/s`, 0-sync) by **1.18× E2E / 1.65× Rollout** across all `B=4..64` cases while delivering strict KL=0; gap vs non-det FP8 SGLang `TP=4` (`5.81 s`, 0-sync) shrinks from **5.78× → 1.70×**; full-tile `B=512` reaches **4,776.1 tok/s E2E** (rollout only 28.8% of step) | [e2e_bench.md](docs/reports/e2e_bench.md) |
 
 ## Repository Structure
 
 ```text
 glm-kl0/
 ├── src/glm_kl0/
-│   ├── config.py                  # Central KL0Config dataclass (env-configurable)
+│   ├── config.py                  # KL0Config dataclass, presets ("p2" | "compat"), parse_bool_env
+│   ├── patch_registry.py          # Centralized monkeypatch registry & InstallReport.uninstall()
 │   ├── __init__.py                # One-call runtime installer: install_kl0(model, cfg)
 │   ├── ops/                       # Operator patches & deterministic kernels
 │   │   ├── persistent_bwd.py      # TileLang Persistent CTA Sparse MLA backward kernel
@@ -53,10 +54,10 @@ glm-kl0/
 │   │   ├── dsa_pools.py           # Incremental DSA index pool selection
 │   │   ├── kda_cache.py           # KDA 64-token block-boundary state & short-conv cache
 │   │   └── sampling.py            # Rollout context & shadow check helpers
-│   ├── runtime/                   # Distributed training, flex rollout, online GRPO & ckpt
-│   └── bench/                     # CUDA event / CUPTI profiling & KL0 ablation analysis
-├── scripts/                       # Launch scripts for 4L HF KL0 & profiling
-├── tests/                         # CPU unit tests + GPU operator verification
+│   ├── runtime/                   # Distributed training, flex rollout, online GRPO & checkpointing
+│   └── bench/                     # Public P2 E2E runner (e2e.py), CUDA event profiling & analysis
+├── scripts/                       # Launch scripts: run_e2e.sh, run_kl0.sh, run_profile.sh
+├── tests/                         # Pure-Python CPU regression tests + GPU verification
 └── docs/                          # Architecture overview & milestone reports
 ```
 
@@ -68,30 +69,78 @@ glm-kl0/
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-### 2. Programmatic Integration
+### 2. Programmatic Integration (Presets & Clean Uninstall)
 
 ```python
 from glm_kl0 import KL0Config, install_kl0
 
-cfg = KL0Config.from_env()
-install_kl0(model, cfg)
+# Default fastest strict KL0 ("p2") or historical bit-exact trajectory ("compat"):
+cfg = KL0Config.preset("p2")      # or KL0Config.preset("compat") / KL0Config.from_env()
+report = install_kl0(model, cfg)  # dict-compatible InstallReport
+
+# ... run rollout + training ...
+report.uninstall()                # restores all patched attributes in LIFO order
 ```
 
-### 3. Running Single-Framework KL0 on H200 (4 GPUs, EP4)
+### 3. Reproducing P2 End-to-End Rollout + Training & Strict KL0 on H200 (4 GPUs, EP4)
 
-Inside a container with Megatron-LM, `slime`, FLA, and TileLang:
+`scripts/run_e2e.sh` supports `ROLLOUT_BACKEND=piecewise_graph` (P2-b, default), `batched_eager` (P2-a), `seq`, and `native_train`, and verifies strict KL0 across both `rep=0` (capture) and `rep=1` (post-`opt.step()` replay):
 
 ```bash
+# P2-b Piecewise CUDA Graph E2E sweep + strict KL0 check (R=16..512, B=4..64)
+GPUS=4,5,6,7 PORT=39741 \
+HF_CHECKPOINT=/path/to/GLM-5.3-Flash-4layers \
+PROMPT_DATA=/path/to/prompts.jsonl \
+RUN_DIR=/local/e2e-p2b-run \
+ROLLOUT_BACKEND=piecewise_graph CASES=16:4,512:4,512:64 REPEATS=1 CHECK_KL0=1 \
+bash scripts/run_e2e.sh
+
+# P2-a Eager Batched Decode
+ROLLOUT_BACKEND=batched_eager CASES=512:4 ... bash scripts/run_e2e.sh
+
+# Historical compat preset (sequential dual-cache, PyTorch mHC/DSA/logprob)
+KL0_PRESET=compat ROLLOUT_BACKEND=seq CASES=16:4 ... bash scripts/run_e2e.sh
+```
+
+### 4. Single-Framework Trainer & Profiling Entrypoints
+
+```bash
+# Full audit trainer (supports ONLINE_GRPO=1, FLEX=1, CHECKPOINT=1, RESUME=<dir>, ROW_STATS=1)
 GPUS=4,5,6,7 PORT=39721 \
 HF_CHECKPOINT=/path/to/GLM-5.3-Flash-4layers \
 PROMPT_DATA=/path/to/prompts.jsonl \
 RUN_DIR=/local/kl0-run-01 \
+STEPS=4 N=16 AUDIT=1 \
 bash scripts/run_kl0.sh
+
+# Training-step profiler (sets BENCH=1 AUDIT=0; DETAIL=none|cpu|gpu|both)
+GPUS=4,5,6,7 PORT=39722 \
+HF_CHECKPOINT=/path/to/GLM-5.3-Flash-4layers \
+PROMPT_DATA=/path/to/prompts.jsonl \
+RUN_DIR=/local/kl0-profile-01 \
+STEPS=16 N=16 DETAIL=cpu \
+bash scripts/run_profile.sh
 ```
+
+## Verified Software Environment
+
+| Component | Verified Version |
+|---|---|
+| Hardware | 4× NVIDIA H200 (141 GiB HBM3e, EP4, TP/PP/CP=1) |
+| Python | 3.12.3 (CPU tests also run on 3.10+) |
+| PyTorch / CUDA | `2.13.0+cu130` / CUDA `13.0` |
+| Triton | `3.7.1` |
+| FLA (`flash-linear-attention`) | `0.5.2` |
+| TileLang | `0.1.12` |
+| Transformer Engine | `2.18.0` |
+| Transformers | `5.12.1` |
+| `blake3` | `1.0.10` |
+| Upstream training stack | Megatron-LM + `slime` (unmodified on disk; mounted via `PYTHONPATH`) |
 
 ## Current Scope & Known Boundaries
 
 - Verified on single-node H200 (4 GPUs, EP4, TP/PP/CP=1, BF16) with 4-layer real HF weights (3 KDA + 1 DSA, 288 experts) and 8-layer random-init weights (checkpoint resume & cross-node Triton pin).
+- `PiecewiseGraphDecoder` (`cache/graph_decode.py`) currently targets the verified 4-layer layout (3 KDA + 1 DSA/MoE) with synchronous fixed-length batched decode (`B_local <= 128`).
 - `resp_logprob.py` (P0) + `sparse_output.py` (P1) passed full 16-step end-to-end parameter/gradient/Adam bit-exact audit vs `train-rows/floor`; `det_logprob.py` + `indexer_tiles.py` + P2-b `PiecewiseGraphDecoder` passed **1,079,424/1,079,424** strict KL0 positions (`R=16..1024, B=4..512`, both capture and post-`opt.step()` replay).
-- Next milestones: unknown-EOS dynamic batching / continuous batching over `PiecewiseGraphDecoder`, multi-node / full 45-layer validation, and FP8 deterministic decode investigation.
+- Next milestones: unknown-EOS continuous batching over `PiecewiseGraphDecoder`, multi-node / full 45-layer generalization, and FP8 deterministic decode investigation.
 - See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed design rationale.
