@@ -63,7 +63,7 @@ Key structural invariants:
   - Standalone DSA backward installation is also available via `install_dsa_backward(cfg)` (e.g. for `native_train` baselines).
 - **Two Explicit Presets (`KL0Config.preset` / `KL0_PRESET`)**:
   - `p2` (default): Fastest strict KL0 (`fast_mhc=True`, `fast_dsa=True`, `fast_moe_pad=True`, `triton_det_logprob=True`, `piecewise_graph_decode=True`, `moe_mask_dummy=True`, `rollout_backend="piecewise_graph"`).
-  - `compat`: Bit-exact match to the historical `train-rows/floor` reference trajectory (`mhc_tiles`, `sparse_order`, `fixed_moe`, chunked `LP_CHUNK=1` logprob, sequential `CompactDSA` + `KdaRollout`).
+  - `compat`: Designed to match the historical `train-rows/floor` operator stack (`mhc_tiles`, `sparse_order`, `fixed_moe`, chunked `LP_CHUNK=1` logprob, sequential `CompactDSA` + `KdaRollout`). Verified on same-run sampler/trainer KL0 (`16:4`); step-by-step grad/param/Adam cross-auditing of the current commit against historical `train-rows/floor` has not been re-run.
 
 ## Root Causes Solved
 
@@ -104,7 +104,7 @@ Key structural invariants:
 
 8. **Cold-Cache FLA Triton Autotune Drift Across Sequence-Length Buckets (`determinism/fla_autotune.py`)**
    - Upstream FLA `l2norm_fwd_kernel` / `layer_norm_gated_fwd_kernel` (and their `_bwd_kernel` counterparts) include sequence-length bucket `NB = triton.cdiv(T, 65536)` in Triton autotuner keys, so decode (`NB=1`) and training (`NB>=3`) autotune independently. On a fresh empty Triton cache, tiny `NB=1` micro-benchmarks (~3 µs) can select a `>= 32 threads/row` config (`BT=8/w=8`, `BT=8/w=16`, `BT=16/w=16`), which changes FP32 `tl.sum(..., axis=1)` reduction order by 1 BF16 ULP relative to the `<= 16 threads/row` configs selected on `NB>=3` and propagates into strict KL0 mismatches (independent of graph vs. eager).
-   - `fla_autotune.py` (`PIN_FLA_AUTOTUNE=1`, enabled by default) pins the 7 config-sensitive FLA `Autotuner` targets to a single canonical bit-exact H200 config (`len(at.configs) == 1`), taking Triton's direct fast path and eliminating both in-process `self.cache` and cross-process disk `.autotune.json` races while preserving bit-exactness with historical H200 trajectories.
+   - `fla_autotune.py` (`PIN_FLA_AUTOTUNE=1`, enabled by default) pins the 7 config-sensitive FLA `Autotuner` targets to a single canonical H200 config (`len(at.configs) == 1`) from the `<= 16 threads/row` reduction class, taking Triton's direct fast path and eliminating both in-process `self.cache` and cross-process disk `.autotune.json` races. This targets numerical consistency with historical H200 runs; current cold- and warm-cache verification covers same-run sampler/trainer sampled-token FP32 logprobs (`0 / 196,864` across `checked_reps=[0, 1]`), and step-by-step grad/param/Adam cross-auditing against historical `train-rows/floor` has not been re-run on this commit.
 
 ## Known Architectural Assumptions
 

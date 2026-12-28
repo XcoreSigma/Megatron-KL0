@@ -1,5 +1,6 @@
 """Pure-Python tests for KL0Config parsing, validation, and package syntax integrity."""
 import ast
+from dataclasses import fields
 import os
 from pathlib import Path
 import unittest
@@ -21,6 +22,54 @@ class TestConfigAndIntegrity(unittest.TestCase):
         self.assertTrue(cfg.fast_moe_pad)
         self.assertTrue(cfg.piecewise_graph_decode)
         self.assertTrue(cfg.moe_mask_dummy)
+
+    def test_legacy_positional_argument_order_preserved(self):
+        # Positional construction from a363422 must keep all legacy slots intact
+        # and leave newly appended pin_fla_autotune enabled by default.
+        cfg = KL0Config("persistent", 132, 512, 1200, True, True, False)
+        self.assertEqual(cfg.dsa_backward, "persistent")
+        self.assertEqual(cfg.persistent_ctas, 132)
+        self.assertEqual(cfg.persistent_threads, 512)
+        self.assertEqual(cfg.persistent_workspace_mib, 1200)
+        self.assertTrue(cfg.check_dsa_indices)
+        self.assertTrue(cfg.causal_kda)
+        self.assertFalse(cfg.stable_dsa_index)
+        self.assertTrue(cfg.pin_fla_autotune)
+
+        legacy_prefix = [
+            "dsa_backward",
+            "persistent_ctas",
+            "persistent_threads",
+            "persistent_workspace_mib",
+            "check_dsa_indices",
+            "causal_kda",
+            "stable_dsa_index",
+            "tiled_linear",
+            "tiled_mhc",
+            "tiled_router",
+            "tiled_indexer",
+            "disable_bf16_reduced_precision",
+            "train_moe_pad",
+            "rollout_moe_pad",
+            "moe_capacity_rows",
+            "response_only_logprob",
+            "sparse_output_layer",
+            "triton_det_logprob",
+            "fast_mhc",
+            "fast_dsa",
+            "fast_moe_pad",
+            "piecewise_graph_decode",
+            "moe_mask_dummy",
+            "cache_tile",
+            "compact_decode",
+            "reuse_kda_bounds",
+            "rollout_backend",
+            "mem_fraction",
+            "triton_pin_mode",
+        ]
+        actual_names = [f.name for f in fields(KL0Config)]
+        self.assertEqual(actual_names[: len(legacy_prefix)], legacy_prefix)
+        self.assertEqual(actual_names[len(legacy_prefix) :], ["pin_fla_autotune"])
 
     def test_env_overrides(self):
         env = {

@@ -93,7 +93,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```python
 from glm_kl0 import KL0Config, install_kl0
 
-# Default fastest strict KL0 ("p2") or historical bit-exact trajectory ("compat"):
+# Default fastest strict KL0 ("p2") or historical operator stack ("compat"):
 cfg = KL0Config.preset("p2")      # or KL0Config.preset("compat") / KL0Config.from_env()
 report = install_kl0(model, cfg)  # dict-compatible InstallReport
 
@@ -179,6 +179,7 @@ bash scripts/run_profile.sh
 
 - Verified on single-node H200 (4 GPUs, EP4, TP/PP/CP=1, BF16) with 4-layer real HF weights (3 KDA + 1 DSA, 288 experts) and 8-layer random-init weights (checkpoint resume & cross-node Triton pin).
 - `PiecewiseGraphDecoder` (`rollout/graph_decode.py`) currently targets the verified 4-layer layout (3 KDA + 1 DSA/MoE) with synchronous fixed-length batched decode (`B_local <= 128`).
-- `resp_logprob.py` (P0) + `sparse_output.py` (P1) passed full 16-step end-to-end parameter/gradient/Adam bit-exact audit vs `train-rows/floor` ([train_accel.md](docs/reports/train_accel.md)); the `compat` preset (`KL0_PRESET=compat`, `seq` backend) has been verified on self-KL0 (`16:4`), while `det_logprob.py` + `indexer_tiles.py` + P2-b `PiecewiseGraphDecoder` passed **1,079,424/1,079,424** strict KL0 positions (`R=16..1024, B=4..512`, both capture and post-`opt.step()` replay).
+- `PIN_FLA_AUTOTUNE=1` is enabled by default in both `p2` and `compat` presets (`determinism/fla_autotune.py`) to pin 7 config-sensitive FLA Triton `Autotuner` targets across sequence-length `NB` buckets, ensuring strict KL0 on both fresh empty and warm Triton caches (`0/196,864` sampled-token FP32 logprob diffs across `checked_reps=[0, 1]` on H200). Setting `PIN_FLA_AUTOTUNE=0` disables this pinning and re-exposes cold-cache `NB=1` vs `NB>=3` reduction-order drift in both `piecewise_graph` and `batched_eager`.
+- `resp_logprob.py` (P0) + `sparse_output.py` (P1) passed full 16-step end-to-end parameter/gradient/Adam bit-exact audit vs `train-rows/floor` ([train_accel.md](docs/reports/train_accel.md)); on the current commit, `compat` (`KL0_PRESET=compat`, `seq`) and `p2` (`piecewise_graph`, `batched_eager`) have been verified on same-run sampler/trainer sampled-token logprobs, while step-by-step grad/param/Adam cross-auditing against historical `train-rows/floor` has not been re-run. Historical `det_logprob.py` + `indexer_tiles.py` + P2-b `PiecewiseGraphDecoder` benchmarks passed **1,079,424/1,079,424** strict KL0 positions (`R=16..1024, B=4..512`, both capture and post-`opt.step()` replay).
 - Next milestones: unknown-EOS continuous batching over `PiecewiseGraphDecoder`, multi-node / full 45-layer generalization, and FP8 deterministic decode investigation.
 - See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed design rationale.

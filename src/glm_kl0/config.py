@@ -48,8 +48,6 @@ class KL0Config:
 
     # KDA operator fix: disable FLA safe_gate prefix dependence with head_dim=128 specialization.
     causal_kda: bool = True
-    # Pin FLA Triton autotune configs to reduction-invariant choices across NB buckets & caches.
-    pin_fla_autotune: bool = True
 
     # Stable DSA indexer scoring (128x128 FP32 tiles + stable argsort).
     stable_dsa_index: bool = True
@@ -91,6 +89,10 @@ class KL0Config:
     # Optional cross-node Triton autotune pinning.
     triton_pin_mode: str = ""
 
+    # Pin FLA Triton autotune configs to reduction-invariant choices across NB buckets & caches.
+    # Appended after legacy fields to preserve positional-argument compatibility.
+    pin_fla_autotune: bool = True
+
     def validate(self) -> "KL0Config":
         if self.dsa_backward not in ("persistent", "blocked", "atomic"):
             raise ValueError(f"Unsupported dsa_backward: {self.dsa_backward}")
@@ -114,9 +116,11 @@ class KL0Config:
 
         - ``"p2"`` (default): Fastest strict KL0 configuration (Triton mHC/DSA/logprob,
           fast MoE eval padding, piecewise CUDA-graph batched decode).
-        - ``"compat"``: Bit-exact match to the historical ``train-rows/floor`` reference
-          trajectory (PyTorch mHC tiles, ``sparse_order``, ``fixed_moe``, chunked logprob,
-          sequential dual-cache rollout).
+        - ``"compat"``: Designed to match the historical ``train-rows/floor`` operator
+          stack (PyTorch mHC tiles, ``sparse_order``, ``fixed_moe``, chunked logprob,
+          sequential dual-cache rollout). Verified on same-run sampler/trainer KL0;
+          step-by-step grad/param/Adam cross-auditing of the current commit against
+          historical ``train-rows/floor`` has not been re-run.
         """
         key = name.strip().lower()
         if key in ("p2", "kl0_p2", "default"):
