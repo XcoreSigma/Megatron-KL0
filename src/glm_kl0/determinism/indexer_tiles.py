@@ -16,6 +16,8 @@ in prefill, decode, and training.
 """
 from __future__ import annotations
 
+import sys
+
 import torch
 from torch.nn import functional as F
 
@@ -127,25 +129,39 @@ def install(tile: int = 128):
         mod._orig_project = orig_proj
         mod.project = new_proj
         mod._weights_tiled_installed = True
-        alias_originals = []
-        # Update already-imported aliases in compact / batched_cache if present.
-        for alias_mod_name, attr in (
+        alias_specs = (
             ("compact", "project"),
             ("glm_kl0.cache.compact_dsa", "project"),
             ("batched_cache", "dsa_project"),
             ("glm_kl0.cache.batched_cache", "dsa_project"),
-        ):
-            try:
-                am = __import__(alias_mod_name, fromlist=[attr])
-                if hasattr(am, attr):
-                    alias_originals.append((am, attr, getattr(am, attr)))
-                    setattr(am, attr, new_proj)
-            except ImportError:
-                pass
+            ("batched_cache_v2", "dsa_project"),
+            ("glm_kl0.cache.batched_cache_v2", "dsa_project"),
+            ("graph_decode", "dsa_project"),
+            ("glm_kl0.cache.graph_decode", "dsa_project"),
+        )
+        alias_originals = []
+        # Update already-imported aliases in compact / batched_cache / batched_cache_v2 / graph_decode.
+        for alias_mod_name, attr in alias_specs:
+            am = sys.modules.get(alias_mod_name)
+            if am is None:
+                try:
+                    am = __import__(alias_mod_name, fromlist=[attr])
+                except ImportError:
+                    continue
+            if hasattr(am, attr):
+                alias_originals.append((am, attr, getattr(am, attr)))
+                setattr(am, attr, new_proj)
 
-        def _restore_mod(m=mod, orig=orig_proj, aliases=alias_originals):
+        def _restore_mod(m=mod, orig=orig_proj, patched=new_proj, aliases=alias_originals, specs=alias_specs):
+            seen_restored = set()
             for am, attr, prev in aliases:
                 setattr(am, attr, prev)
+                seen_restored.add((id(am), attr))
+            # Also restore any alias modules that were imported after install().
+            for alias_mod_name, attr in specs:
+                am = sys.modules.get(alias_mod_name)
+                if am is not None and (id(am), attr) not in seen_restored and getattr(am, attr, None) is patched:
+                    setattr(am, attr, orig)
             m.project = orig
             m._weights_tiled_installed = False
 

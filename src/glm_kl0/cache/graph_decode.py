@@ -532,6 +532,19 @@ class _GraphRolloutContext:
 _GRAPH_DECODER_CACHE: dict[tuple[int, int, int, int, bool | None], PiecewiseGraphDecoder] = {}
 
 
+def clear_graph_decoder_cache(model=None) -> int:
+    """Evict cached ``PiecewiseGraphDecoder`` instances for ``model`` (or all models when ``None``)."""
+    if model is None:
+        count = len(_GRAPH_DECODER_CACHE)
+        _GRAPH_DECODER_CACHE.clear()
+        return count
+    target_id = id(model)
+    stale_keys = [k for k, dec in _GRAPH_DECODER_CACHE.items() if k[0] == target_id or dec.model is model]
+    for k in stale_keys:
+        del _GRAPH_DECODER_CACHE[k]
+    return len(stale_keys)
+
+
 def get_graph_decoder(
     model,
     batch_size: int,

@@ -20,26 +20,46 @@ mkdir -p "$RUN_DIR"
 export CUDA_VISIBLE_DEVICES="$GPUS"
 export PYTHONPATH="$REPO_ROOT/src:${SLIME_ROOT:-/root/slime}:${MEGATRON_ROOT:-/root/Megatron-LM}:${PYTHONPATH:-}"
 
-# Deterministic CUDA / NCCL environment
-export CUBLAS_WORKSPACE_CONFIG=:4096:8
-export NVTE_ALLOW_NONDETERMINISTIC_ALGO=0
-export CUDA_DEVICE_MAX_CONNECTIONS=1
-export NCCL_ALGO=Ring NCCL_IB_DISABLE=1 NCCL_NVLS_ENABLE=0
+# Transport / runtime environment
+export NCCL_IB_DISABLE=1
 export NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-lo}
 export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-lo}
 export NCCL_CUMEM_ENABLE=0
 export PYTHONHASHSEED=42 OMP_NUM_THREADS=2 TOKENIZERS_PARALLELISM=false
 
-# Default P2 E2E configuration
+# Default P2 E2E configuration.
+# Leave ROLLOUT_BACKEND unset unless explicitly provided so KL0_PRESET=compat (-> seq)
+# and P2_GRAPH=0 (-> batched_eager) resolve automatically inside Python.
 export KL0_PRESET=${KL0_PRESET:-p2}
-export ROLLOUT_BACKEND=${ROLLOUT_BACKEND:-piecewise_graph}
 export DSA_BACKEND=${DSA_BACKEND:-persistent}
 export CASES=${CASES:-16:4,512:4,512:64}
 export REPEATS=${REPEATS:-1}
 export CHECK_KL0=${CHECK_KL0:-1}
 export STRICT_KL0=${STRICT_KL0:-1}
 export MEM_FRACTION=${MEM_FRACTION:-0.80}
-export LP_CHUNK=${LP_CHUNK:-1}
+
+EFFECTIVE_BACKEND=$(printf '%s' "${ROLLOUT_BACKEND:-${E2E_MODE:-}}" | tr '[:upper:]' '[:lower:]')
+if [[ "$EFFECTIVE_BACKEND" == "native_train" ]]; then
+  DET_MODE=${DET_MODE:-0}
+  LP_CHUNK=${LP_CHUNK:-256}
+else
+  DET_MODE=${DET_MODE:-1}
+  LP_CHUNK=${LP_CHUNK:-1}
+fi
+export DET_MODE LP_CHUNK
+
+if [[ "$DET_MODE" == "1" ]]; then
+  export CUBLAS_WORKSPACE_CONFIG=:4096:8
+  export NVTE_ALLOW_NONDETERMINISTIC_ALGO=0
+  export CUDA_DEVICE_MAX_CONNECTIONS=1
+  export NCCL_ALGO=Ring
+  export NCCL_NVLS_ENABLE=0
+  DET_ARGS=(--deterministic-mode)
+else
+  unset CUBLAS_WORKSPACE_CONFIG CUDA_DEVICE_MAX_CONNECTIONS NCCL_ALGO NCCL_NVLS_ENABLE || true
+  export NVTE_ALLOW_NONDETERMINISTIC_ALGO=1
+  DET_ARGS=()
+fi
 
 torchrun \
   --master-addr=127.0.0.1 \
@@ -59,4 +79,4 @@ torchrun \
   --optimizer adam --lr 1e-6 --lr-decay-style constant --weight-decay 0.1 --adam-beta1 0.9 --adam-beta2 0.98 \
   --no-load-optim --no-load-rng --freeze-params-name-list 'model.visual.*' \
   --attention-dropout 0 --hidden-dropout 0 --bf16 --accumulate-allreduce-grads-in-fp32 \
-  --attention-softmax-in-fp32 --deterministic-mode --distributed-timeout-minutes 15
+  --attention-softmax-in-fp32 "${DET_ARGS[@]}" --distributed-timeout-minutes 15

@@ -112,6 +112,7 @@ def init_runtime(
     dsa_backend: str | None = None,
     mem_fraction: float | None = None,
     install_dsa_bwd: bool = True,
+    require_deterministic: bool = True,
 ) -> RuntimeContext:
     import torch
     import torch.distributed as dist
@@ -133,7 +134,8 @@ def init_runtime(
     args = parse_args()
     args.rank = rank
     args.local_rank = local_rank
-    assert args.deterministic_mode, "KL0 runtime requires --deterministic-mode"
+    if require_deterministic:
+        assert args.deterministic_mode, "KL0 runtime requires --deterministic-mode"
 
     dist.init_process_group("nccl", device_id=torch.device("cuda", local_rank))
     initialize.init(args)

@@ -95,11 +95,29 @@ RUN_DIR=/local/e2e-p2b-run \
 ROLLOUT_BACKEND=piecewise_graph CASES=16:4,512:4,512:64 REPEATS=1 CHECK_KL0=1 \
 bash scripts/run_e2e.sh
 
-# P2-a Eager Batched Decode
-ROLLOUT_BACKEND=batched_eager CASES=512:4 ... bash scripts/run_e2e.sh
+# P2-a Eager Batched Decode (or pass P2_GRAPH=0 without ROLLOUT_BACKEND)
+GPUS=4,5,6,7 PORT=39742 \
+HF_CHECKPOINT=/path/to/GLM-5.3-Flash-4layers \
+PROMPT_DATA=/path/to/prompts.jsonl \
+RUN_DIR=/local/e2e-p2a-run \
+ROLLOUT_BACKEND=batched_eager CASES=512:4 REPEATS=1 CHECK_KL0=1 \
+bash scripts/run_e2e.sh
 
-# Historical compat preset (sequential dual-cache, PyTorch mHC/DSA/logprob)
-KL0_PRESET=compat ROLLOUT_BACKEND=seq CASES=16:4 ... bash scripts/run_e2e.sh
+# Historical compat preset (automatically resolves to seq dual-cache, PyTorch mHC/DSA/logprob)
+GPUS=4,5,6,7 PORT=39743 \
+HF_CHECKPOINT=/path/to/GLM-5.3-Flash-4layers \
+PROMPT_DATA=/path/to/prompts.jsonl \
+RUN_DIR=/local/e2e-compat-run \
+KL0_PRESET=compat CASES=16:4 REPEATS=1 CHECK_KL0=1 \
+bash scripts/run_e2e.sh
+
+# Native Megatron training-only baseline (automatically defaults DET_MODE=0, LP_CHUNK=256)
+GPUS=4,5,6,7 PORT=39744 \
+HF_CHECKPOINT=/path/to/GLM-5.3-Flash-4layers \
+PROMPT_DATA=/path/to/prompts.jsonl \
+RUN_DIR=/local/e2e-native-run \
+ROLLOUT_BACKEND=native_train CASES=16:4,512:4,512:64 REPEATS=1 \
+bash scripts/run_e2e.sh
 ```
 
 ### 4. Single-Framework Trainer & Profiling Entrypoints
@@ -135,12 +153,13 @@ bash scripts/run_profile.sh
 | Transformer Engine | `2.18.0` |
 | Transformers | `5.12.1` |
 | `blake3` | `1.0.10` |
-| Upstream training stack | Megatron-LM + `slime` (unmodified on disk; mounted via `PYTHONPATH`) |
+| Megatron-LM (`megatron-core`) | `0.20.0` (container base commit `a9e654dcfed7` with container-baked GLM-5/slime patches; unmodified by `glm-kl0`) |
+| `slime` | `0.4.0` (unmodified on disk; mounted via `PYTHONPATH`) |
 
 ## Current Scope & Known Boundaries
 
 - Verified on single-node H200 (4 GPUs, EP4, TP/PP/CP=1, BF16) with 4-layer real HF weights (3 KDA + 1 DSA, 288 experts) and 8-layer random-init weights (checkpoint resume & cross-node Triton pin).
 - `PiecewiseGraphDecoder` (`cache/graph_decode.py`) currently targets the verified 4-layer layout (3 KDA + 1 DSA/MoE) with synchronous fixed-length batched decode (`B_local <= 128`).
-- `resp_logprob.py` (P0) + `sparse_output.py` (P1) passed full 16-step end-to-end parameter/gradient/Adam bit-exact audit vs `train-rows/floor`; `det_logprob.py` + `indexer_tiles.py` + P2-b `PiecewiseGraphDecoder` passed **1,079,424/1,079,424** strict KL0 positions (`R=16..1024, B=4..512`, both capture and post-`opt.step()` replay).
+- `resp_logprob.py` (P0) + `sparse_output.py` (P1) passed full 16-step end-to-end parameter/gradient/Adam bit-exact audit vs `train-rows/floor` ([train_accel.md](docs/reports/train_accel.md)); the `compat` preset (`KL0_PRESET=compat`, `seq` backend) has been verified on self-KL0 (`16:4`), while `det_logprob.py` + `indexer_tiles.py` + P2-b `PiecewiseGraphDecoder` passed **1,079,424/1,079,424** strict KL0 positions (`R=16..1024, B=4..512`, both capture and post-`opt.step()` replay).
 - Next milestones: unknown-EOS continuous batching over `PiecewiseGraphDecoder`, multi-node / full 45-layer generalization, and FP8 deterministic decode investigation.
 - See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed design rationale.

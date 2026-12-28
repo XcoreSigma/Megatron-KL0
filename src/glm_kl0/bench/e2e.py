@@ -22,9 +22,10 @@ import statistics
 import time
 
 from glm_kl0 import KL0Config, install_kl0, parse_bool_env
+from glm_kl0.config import VALID_ROLLOUT_BACKENDS, normalize_rollout_backend
 from glm_kl0.runtime.dist_setup import attach_dsa_bwd_observer, init_runtime
 
-VALID_E2E_BACKENDS = ("piecewise_graph", "batched_eager", "seq", "native_train")
+VALID_E2E_BACKENDS = VALID_ROLLOUT_BACKENDS
 
 
 def parse_cases(spec: str) -> list[tuple[int, int]]:
@@ -48,20 +49,38 @@ def parse_cases(spec: str) -> list[tuple[int, int]]:
 
 def resolve_backend(cfg: KL0Config) -> str:
     """Resolve active E2E backend from ``ROLLOUT_BACKEND`` / ``E2E_MODE`` / ``KL0Config``."""
-    raw = os.getenv("ROLLOUT_BACKEND") or os.getenv("E2E_MODE") or cfg.rollout_backend
-    key = raw.strip().lower()
-    aliases = {
-        "kl0_batched": "piecewise_graph" if cfg.piecewise_graph_decode else "batched_eager",
-        "kl0_seq": "seq",
-        "graph": "piecewise_graph",
-        "eager": "batched_eager",
-    }
-    backend = aliases.get(key, key)
+    raw = (os.getenv("ROLLOUT_BACKEND") or os.getenv("E2E_MODE") or cfg.rollout_backend).strip()
+    backend = normalize_rollout_backend(raw, piecewise_graph_decode=cfg.piecewise_graph_decode)
     if backend not in VALID_E2E_BACKENDS:
         raise ValueError(f"Unsupported E2E backend {raw!r}; expected one of {VALID_E2E_BACKENDS}")
     if backend == "piecewise_graph" and not (cfg.fast_mhc and cfg.fast_dsa):
         raise ValueError("rollout_backend='piecewise_graph' requires fast_mhc=True and fast_dsa=True (P2 preset)")
     return backend
+
+
+def build_prompt_pool(raw_lines, encode_fn, prompt_len: int, min_prompts: int = 512) -> list[list[int]]:
+    """Build ``min_prompts`` fixed-length prompts from JSONL lines with non-empty validation."""
+    if prompt_len <= 0:
+        raise ValueError(f"PROMPT_LEN must be positive, got {prompt_len}")
+    if min_prompts <= 0:
+        raise ValueError(f"min_prompts must be positive, got {min_prompts}")
+
+    target_seed_tokens = max(70, min_prompts) * prompt_len
+    pool: list[int] = []
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        obj = json.loads(line)
+        pool.extend(encode_fn(obj["prompt"][0]["content"]))
+        if len(pool) >= target_seed_tokens:
+            break
+    if not pool:
+        raise ValueError("prompt_data yielded zero tokens; cannot construct E2E prompts")
+
+    needed_tokens = (min_prompts + 8) * prompt_len
+    while len(pool) < needed_tokens:
+        pool.extend(pool[: min(len(pool), 64 * prompt_len)])
+    return [pool[i * prompt_len : (i + 1) * prompt_len] for i in range(min_prompts)]
 
 
 def main():
@@ -74,8 +93,21 @@ def main():
 
     cfg = KL0Config.from_env()
     backend = resolve_backend(cfg)
+    cases = parse_cases(os.getenv("CASES", "16:4,512:4,512:64"))
+    repeats = int(os.getenv("REPEATS", "1"))
+    if repeats < 1:
+        raise ValueError(f"REPEATS must be >= 1, got {repeats}")
+    prompt_len = int(os.getenv("PROMPT_LEN", "2048"))
+    if prompt_len <= 0:
+        raise ValueError(f"PROMPT_LEN must be positive, got {prompt_len}")
+
     mem_fraction = cfg.mem_fraction if cfg.mem_fraction is not None else 0.80
-    ctx = init_runtime(dsa_backend=cfg.dsa_backward, mem_fraction=mem_fraction, install_dsa_bwd=False)
+    ctx = init_runtime(
+        dsa_backend=cfg.dsa_backward,
+        mem_fraction=mem_fraction,
+        install_dsa_bwd=False,
+        require_deterministic=(backend != "native_train"),
+    )
     a, m, opt, sched, models, sm = ctx.args, ctx.model, ctx.optimizer, ctx.scheduler, ctx.models, ctx.sm
     rank = ctx.rank
     world_size = ctx.world_size
@@ -105,20 +137,15 @@ def main():
 
     attach_dsa_bwd_observer(ctx)
 
-    prompt_len = int(os.getenv("PROMPT_LEN", "2048"))
     tok = AutoTokenizer.from_pretrained(a.hf_checkpoint, trust_remote_code=True)
     raw_lines = Path(a.prompt_data).read_text().splitlines()
-    pool: list[int] = []
-    for line in raw_lines:
-        if not line.strip():
-            continue
-        obj = json.loads(line)
-        pool.extend(tok.encode(obj["prompt"][0]["content"], add_special_tokens=False))
-        if len(pool) >= 70 * prompt_len:
-            break
-    while len(pool) < 520 * prompt_len:
-        pool.extend(pool[: min(len(pool), 64 * prompt_len)])
-    all_prompts = [pool[i * prompt_len : (i + 1) * prompt_len] for i in range(512)]
+    min_prompts = max(512, max(b for _, b in cases))
+    all_prompts = build_prompt_pool(
+        raw_lines,
+        lambda text: tok.encode(text, add_special_tokens=False),
+        prompt_len,
+        min_prompts=min_prompts,
+    )
 
     fixed_adv = [-0.866024, 0.866024, 0.866024, -0.866024]
 
@@ -336,8 +363,6 @@ def main():
             full_lps.append(torch.stack(lps))
         return full_seqs, full_lps, prefill_ms, decode_ms
 
-    cases = parse_cases(os.getenv("CASES", "16:4,512:4,512:64"))
-    repeats = int(os.getenv("REPEATS", "1"))
     check_kl0 = parse_bool_env("CHECK_KL0", True)
     strict_kl0 = parse_bool_env("STRICT_KL0", True)
 

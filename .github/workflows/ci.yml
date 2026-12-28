@@ -30,4 +30,7 @@ jobs:
         run: python3 -m compileall -q src tests
 
       - name: Shell script syntax check
-        run: bash -n scripts/*.sh
+        run: |
+          for file in scripts/*.sh; do
+            bash -n "$file" || exit 1
+          done

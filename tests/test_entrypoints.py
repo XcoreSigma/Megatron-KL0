@@ -278,12 +278,593 @@ class TestE2EAndRuntimeHelpers(unittest.TestCase):
             os.environ.pop("ROLLOUT_BACKEND", None)
             self.assertEqual(resolve_backend(p2_cfg), "seq")
 
+    def test_build_prompt_pool_guards_and_sizing(self):
+        import json
+
+        from glm_kl0.bench.e2e import build_prompt_pool
+
+        # P0-2: empty lines / zero tokens must raise instead of looping forever
+        with self.assertRaises(ValueError):
+            build_prompt_pool([], lambda s: [], prompt_len=16, min_prompts=4)
+        empty_jsonl = [json.dumps({"prompt": [{"content": ""}]})]
+        with self.assertRaises(ValueError):
+            build_prompt_pool(empty_jsonl, lambda s: [], prompt_len=16, min_prompts=4)
+        with self.assertRaises(ValueError):
+            build_prompt_pool(empty_jsonl, lambda s: [1, 2], prompt_len=0, min_prompts=4)
+        with self.assertRaises(ValueError):
+            build_prompt_pool(empty_jsonl, lambda s: [1, 2], prompt_len=16, min_prompts=0)
+
+        # Dynamically sizes beyond 512 prompts when B > 512
+        seed_jsonl = [json.dumps({"prompt": [{"content": "hello"}]})]
+        prompts = build_prompt_pool(seed_jsonl, lambda s: [11, 22, 33], prompt_len=8, min_prompts=600)
+        self.assertEqual(len(prompts), 600)
+        self.assertTrue(all(len(p) == 8 for p in prompts))
+
+    def test_run_e2e_sh_env_resolution(self):
+        import subprocess
+        import tempfile
+
+        repo_root = Path(__file__).resolve().parent.parent
+        script = repo_root / "scripts" / "run_e2e.sh"
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin = td_path / "bin"
+            fake_bin.mkdir()
+            torchrun_stub = fake_bin / "torchrun"
+            torchrun_stub.write_text(
+                "#!/bin/bash\n"
+                "echo ROLLOUT_BACKEND=${ROLLOUT_BACKEND-<UNSET>}\n"
+                "echo KL0_PRESET=${KL0_PRESET-<UNSET>}\n"
+                "echo DET_MODE=${DET_MODE-<UNSET>}\n"
+                "echo LP_CHUNK=${LP_CHUNK-<UNSET>}\n"
+                "echo NVTE=${NVTE_ALLOW_NONDETERMINISTIC_ALGO-<UNSET>}\n"
+                "echo ARGS=$*\n"
+            )
+            torchrun_stub.chmod(0o755)
+
+            base_env = {
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "HF_CHECKPOINT": str(td_path / "hf"),
+                "PROMPT_DATA": str(td_path / "prompts.jsonl"),
+                "GPUS": "0,1,2,3",
+            }
+
+            def _run(name: str, extra: dict[str, str]) -> dict[str, str]:
+                env = dict(base_env)
+                env.update(extra)
+                env["RUN_DIR"] = str(td_path / name)
+                out = subprocess.check_output(["bash", str(script)], env=env, text=True)
+                parsed = {}
+                for line in out.splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        parsed[k] = v
+                return parsed
+
+            # 1. compat preset without ROLLOUT_BACKEND -> leaves ROLLOUT_BACKEND unset, DET_MODE=1, LP_CHUNK=1
+            res_compat = _run("compat", {"KL0_PRESET": "compat"})
+            self.assertEqual(res_compat["ROLLOUT_BACKEND"], "<UNSET>")
+            self.assertEqual(res_compat["KL0_PRESET"], "compat")
+            self.assertEqual(res_compat["DET_MODE"], "1")
+            self.assertEqual(res_compat["LP_CHUNK"], "1")
+            self.assertEqual(res_compat["NVTE"], "0")
+            self.assertIn("--deterministic-mode", res_compat["ARGS"])
+
+            # 2. P2_GRAPH=0 without ROLLOUT_BACKEND -> leaves ROLLOUT_BACKEND unset
+            res_eager = _run("eager", {"P2_GRAPH": "0"})
+            self.assertEqual(res_eager["ROLLOUT_BACKEND"], "<UNSET>")
+            self.assertEqual(res_eager["DET_MODE"], "1")
+            self.assertEqual(res_eager["LP_CHUNK"], "1")
+
+            # 3. native_train -> defaults DET_MODE=0, LP_CHUNK=256, NVTE=1, omits --deterministic-mode
+            res_native = _run("native", {"ROLLOUT_BACKEND": "native_train"})
+            self.assertEqual(res_native["ROLLOUT_BACKEND"], "native_train")
+            self.assertEqual(res_native["DET_MODE"], "0")
+            self.assertEqual(res_native["LP_CHUNK"], "256")
+            self.assertEqual(res_native["NVTE"], "1")
+            self.assertNotIn("--deterministic-mode", res_native["ARGS"])
+
     def test_online_grpo_edit_distance(self):
         from glm_kl0.runtime.online_grpo import edit_distance
 
         self.assertEqual(edit_distance("42", "42"), 0)
         self.assertEqual(edit_distance("kitten", "sitting"), 3)
         self.assertEqual(edit_distance("", "abc"), 3)
+
+
+class TestInstallLifecycleAndRollback(unittest.TestCase):
+    def test_mid_install_failure_rolls_back_earlier_patches(self):
+        import tempfile
+
+        def native_fn(q, *a, **kw):
+            return "native"
+
+        mods, sparse_mla = _fake_sparse_mla_modules(native_fn)
+        fake_torch = _fake_torch_module()
+        fake_torch_nn = types.ModuleType("torch.nn")
+        fake_torch_nn.functional = types.SimpleNamespace(linear=lambda x, w: x)
+        fake_torch.nn = fake_torch_nn
+        fake_torch.no_grad = lambda: (lambda fn: fn)
+        mods["torch"] = fake_torch
+        mods["torch.nn"] = fake_torch_nn
+
+        # Force a runtime failure after allow_bf16_reduced_precision_reduction and dsa_backward are mutated.
+        failing_kda = types.ModuleType("glm_kl0.ops.causal_kda")
+
+        def _boom(_cache_dir):
+            raise RuntimeError("boom during causal_kda.install")
+
+        failing_kda.install = _boom
+        failing_kda.uninstall = lambda: None
+        mods["glm_kl0.ops.causal_kda"] = failing_kda
+
+        fake_blocked_mod = types.ModuleType("glm_kl0.ops.blocked_dsa")
+        fake_blocked_mod.blocked = lambda q, *a, **kw: "blocked"
+        mods["glm_kl0.ops.blocked_dsa"] = fake_blocked_mod
+
+        cfg = KL0Config(
+            dsa_backward="blocked",
+            causal_kda=True,
+            stable_dsa_index=False,
+            tiled_linear=False,
+            tiled_mhc=False,
+            tiled_router=False,
+            tiled_indexer=False,
+            disable_bf16_reduced_precision=True,
+            moe_capacity_rows=0,
+            response_only_logprob=False,
+            sparse_output_layer=False,
+            triton_det_logprob=False,
+            fast_mhc=False,
+            fast_dsa=False,
+            fast_moe_pad=False,
+            piecewise_graph_decode=False,
+            moe_mask_dummy=False,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            with patch.dict(sys.modules, mods):
+                import glm_kl0.ops as ops_pkg
+
+                with patch.object(ops_pkg, "causal_kda", failing_kda, create=True):
+                    with patch.object(KL0Config, "validate", return_value=cfg):
+                        with self.assertRaisesRegex(RuntimeError, "boom during causal_kda.install"):
+                            install_kl0(model=None, config=cfg, kda_cache_dir=Path(td) / "kda")
+
+        # Earlier global state and DSA backward patch must both be rolled back.
+        self.assertTrue(fake_torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
+        self.assertIs(sparse_mla.sparse_mla_bwd, native_fn)
+
+    def test_triton_pin_uninstall_restores_autotuner(self):
+        import json
+        import tempfile
+
+        class _FakeJIT:
+            pass
+
+        def orig_check_disk_cache(self, tuning_key, configs, bench_fn):
+            return "orig"
+
+        class _FakeAutotuner:
+            check_disk_cache = orig_check_disk_cache
+
+        triton_mod = types.ModuleType("triton")
+        triton_runtime = types.ModuleType("triton.runtime")
+        triton_autotuner = types.ModuleType("triton.runtime.autotuner")
+        triton_jit = types.ModuleType("triton.runtime.jit")
+        triton_autotuner.Autotuner = _FakeAutotuner
+        triton_jit.JITFunction = _FakeJIT
+        triton_runtime.autotuner = triton_autotuner
+        triton_runtime.jit = triton_jit
+        triton_mod.runtime = triton_runtime
+
+        mods = {
+            "torch": _fake_torch_module(),
+            "triton": triton_mod,
+            "triton.runtime": triton_runtime,
+            "triton.runtime.autotuner": triton_autotuner,
+            "triton.runtime.jit": triton_jit,
+        }
+        cfg = KL0Config(
+            dsa_backward="atomic",
+            causal_kda=False,
+            stable_dsa_index=False,
+            tiled_linear=False,
+            tiled_mhc=False,
+            tiled_router=False,
+            tiled_indexer=False,
+            disable_bf16_reduced_precision=True,
+            moe_capacity_rows=0,
+            response_only_logprob=False,
+            sparse_output_layer=False,
+            triton_det_logprob=False,
+            fast_mhc=False,
+            fast_dsa=False,
+            fast_moe_pad=False,
+            piecewise_graph_decode=False,
+            moe_mask_dummy=False,
+            triton_pin_mode="pair",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            (td_path / "config006.json").write_text(json.dumps({}))
+            (td_path / "config028.json").write_text(json.dumps({}))
+            with patch.dict(sys.modules, mods):
+                with patch.object(KL0Config, "validate", return_value=cfg):
+                    report = install_kl0(model=None, config=cfg, pin_config_dir=td_path)
+                self.assertEqual(report["triton_pin"], "pair")
+                self.assertIsNot(_FakeAutotuner.check_disk_cache, orig_check_disk_cache)
+                report.uninstall()
+                self.assertIs(_FakeAutotuner.check_disk_cache, orig_check_disk_cache)
+
+    def test_p2_compat_p2_roundtrip_and_cleanup(self):
+        import importlib
+        import tempfile
+
+        fake_torch = _fake_torch_module()
+
+        class _FakeLinear:
+            def __init__(self):
+                self.forward = self._orig_forward
+
+            def _orig_forward(self, x, *a, **kw):
+                return x
+
+        class _FakeMLP:
+            def __init__(self):
+                self.forward = self._orig_forward
+
+            def _orig_forward(self, x, *a, **kw):
+                return x
+
+        _FakeMLP.__name__ = "MLP"
+
+        class _FakeOutputLayer:
+            def __init__(self):
+                self.forward = self._orig_forward
+
+            def _orig_forward(self, x, *a, **kw):
+                return x
+
+        class _FakeRouter:
+            def __init__(self):
+                self.gating = self._orig_gating
+
+            def _orig_gating(self, x):
+                return x
+
+        class _FakeModel:
+            def __init__(self):
+                self.attn_proj = _FakeLinear()
+                self.mlp = _FakeMLP()
+                self.output_layer = _FakeOutputLayer()
+                self.router = _FakeRouter()
+
+            def named_modules(self):
+                return [
+                    ("decoder.layers.0.self_attention.q_proj", self.attn_proj),
+                    ("decoder.layers.0.mlp", self.mlp),
+                    ("decoder.layers.1.mlp.router", self.router),
+                    ("language_model.output_layer", self.output_layer),
+                ]
+
+        fake_nn = types.SimpleNamespace(
+            Linear=_FakeLinear,
+            functional=types.SimpleNamespace(linear=lambda x, w: x),
+        )
+        fake_torch.nn = fake_nn
+        fake_torch.no_grad = lambda: (lambda fn: fn)
+
+        def native_bwd(q, *a, **kw):
+            return "native_bwd"
+
+        mods, sparse_mla = _fake_sparse_mla_modules(native_bwd)
+        mods["torch"] = fake_torch
+        mods["torch.nn"] = fake_nn
+
+        # Fake slime_plugins.models.glm5_next.{glm5_next, attention}
+        glm5_next_pkg = types.ModuleType("slime_plugins.models.glm5_next")
+        glm5_next_mod = types.ModuleType("slime_plugins.models.glm5_next.glm5_next")
+        orig_mhc_pre = lambda *a, **kw: "orig_mhc_pre"
+        orig_mhc_post = lambda *a, **kw: "orig_mhc_post"
+        glm5_next_mod.mhc_pre = orig_mhc_pre
+        glm5_next_mod.mhc_post = orig_mhc_post
+
+        attn_mod = types.ModuleType("slime_plugins.models.glm5_next.attention")
+        orig_pooled_topk = lambda *a, **kw: "orig_topk"
+
+        class _FakePooledIndexer:
+            def forward(self, *a, **kw):
+                return "orig_indexer"
+
+        orig_indexer_fwd = _FakePooledIndexer.forward
+        attn_mod.PooledIndexer = _FakePooledIndexer
+        attn_mod.pooled_indexer_topk = orig_pooled_topk
+        glm5_next_pkg.glm5_next = glm5_next_mod
+        glm5_next_pkg.attention = attn_mod
+        mods["slime_plugins.models"].glm5_next = glm5_next_pkg
+        mods["slime_plugins.models.glm5_next"] = glm5_next_pkg
+        mods["slime_plugins.models.glm5_next.glm5_next"] = glm5_next_mod
+        mods["slime_plugins.models.glm5_next.attention"] = attn_mod
+
+        # Fake megatron TEGroupedMLP
+        megatron_pkg = types.ModuleType("megatron")
+        megatron_core = types.ModuleType("megatron.core")
+        megatron_tf = types.ModuleType("megatron.core.transformer")
+        megatron_moe = types.ModuleType("megatron.core.transformer.moe")
+        megatron_exp = types.ModuleType("megatron.core.transformer.moe.experts")
+
+        class _FakeTEGroupedMLP:
+            def forward(self, *a, **kw):
+                return "orig_moe"
+
+        orig_moe_fwd = _FakeTEGroupedMLP.forward
+        megatron_exp.TEGroupedMLP = _FakeTEGroupedMLP
+        mods.update(
+            {
+                "megatron": megatron_pkg,
+                "megatron.core": megatron_core,
+                "megatron.core.transformer": megatron_tf,
+                "megatron.core.transformer.moe": megatron_moe,
+                "megatron.core.transformer.moe.experts": megatron_exp,
+            }
+        )
+
+        # Fake slime.backends.megatron_utils.model (for sparse_output)
+        slime_pkg = types.ModuleType("slime")
+        slime_be = types.ModuleType("slime.backends")
+        slime_mu = types.ModuleType("slime.backends.megatron_utils")
+        slime_model = types.ModuleType("slime.backends.megatron_utils.model")
+        orig_get_batch = lambda *a, **kw: {}
+        slime_model.get_batch = orig_get_batch
+        mods.update(
+            {
+                "slime": slime_pkg,
+                "slime.backends": slime_be,
+                "slime.backends.megatron_utils": slime_mu,
+                "slime.backends.megatron_utils.model": slime_model,
+            }
+        )
+
+        # Fake cache modules (dsa_cache + batched_cache_v2 + graph_decode with cache clear)
+        dsa_cache_mod = types.ModuleType("glm_kl0.cache.dsa_cache")
+        orig_project = lambda *a, **kw: "orig_project"
+        dsa_cache_mod.project = orig_project
+        dsa_cache_mod.pooled_indexer_topk = orig_pooled_topk
+        batched_v2_mod = types.ModuleType("glm_kl0.cache.batched_cache_v2")
+        batched_v2_mod.dsa_project = orig_project
+        graph_dec_mod = types.ModuleType("glm_kl0.cache.graph_decode")
+        graph_dec_mod.dsa_project = orig_project
+        graph_dec_mod._GRAPH_DECODER_CACHE = {}
+
+        def _fake_clear_cache(target_model=None):
+            if target_model is None:
+                n = len(graph_dec_mod._GRAPH_DECODER_CACHE)
+                graph_dec_mod._GRAPH_DECODER_CACHE.clear()
+                return n
+            keys = [
+                k
+                for k, v in graph_dec_mod._GRAPH_DECODER_CACHE.items()
+                if k[0] == id(target_model) or v.model is target_model
+            ]
+            for k in keys:
+                del graph_dec_mod._GRAPH_DECODER_CACHE[k]
+            return len(keys)
+
+        graph_dec_mod.clear_graph_decoder_cache = _fake_clear_cache
+        mods.update(
+            {
+                "glm_kl0.cache.dsa_cache": dsa_cache_mod,
+                "glm_kl0.cache.batched_cache_v2": batched_v2_mod,
+                "glm_kl0.cache.graph_decode": graph_dec_mod,
+            }
+        )
+
+        # Stub GPU-only patch modules while keeping REAL tiled.py, indexer_tiles.py, sparse_output.py
+        persistent_mod = types.ModuleType("glm_kl0.ops.persistent_dsa")
+        persistent_mod.persistent = lambda q, *a, **kw: "persistent"
+
+        kda_state = {"installed": False}
+        causal_kda_mod = types.ModuleType("glm_kl0.ops.causal_kda")
+        causal_kda_mod.install = lambda _d: kda_state.__setitem__("installed", True)
+        causal_kda_mod.uninstall = lambda: kda_state.__setitem__("installed", False)
+
+        fast_dsa_mod = types.ModuleType("glm_kl0.ops.fast_dsa")
+
+        def _install_fast_dsa():
+            origs = ((attn_mod, "pooled_indexer_topk", attn_mod.pooled_indexer_topk),)
+            attn_mod.pooled_indexer_topk = lambda *a, **kw: "fast_dsa"
+            return origs
+
+        fast_dsa_mod.install = _install_fast_dsa
+
+        sparse_order_mod = types.ModuleType("glm_kl0.ops.sparse_order")
+
+        def _install_sparse_order():
+            origs = ((attn_mod, "pooled_indexer_topk", attn_mod.pooled_indexer_topk),)
+            attn_mod.pooled_indexer_topk = lambda *a, **kw: "sparse_order"
+            return origs
+
+        sparse_order_mod.install = _install_sparse_order
+
+        fast_mhc_mod = types.ModuleType("glm_kl0.determinism.fast_mhc")
+
+        def _install_fast_mhc():
+            op, oq = glm5_next_mod.mhc_pre, glm5_next_mod.mhc_post
+            glm5_next_mod.mhc_pre = lambda *a, **kw: "fast_mhc_pre"
+            glm5_next_mod.mhc_post = lambda *a, **kw: "fast_mhc_post"
+            return op, oq
+
+        fast_mhc_mod.install = _install_fast_mhc
+
+        mhc_tiles_mod = types.ModuleType("glm_kl0.determinism.mhc_tiles")
+
+        def _install_mhc_tiles():
+            op = glm5_next_mod.mhc_pre
+            glm5_next_mod.mhc_pre = lambda *a, **kw: "mhc_tiles_pre"
+            return op
+
+        mhc_tiles_mod.install = _install_mhc_tiles
+
+        router_tiles_mod = types.ModuleType("glm_kl0.determinism.router_tiles")
+
+        def _install_router(model, *, tile=128):
+            orig = model.router.gating
+            model.router.gating = lambda x: x
+            return [(model.router, orig)]
+
+        router_tiles_mod.install = _install_router
+
+        fast_moe_mod = types.ModuleType("glm_kl0.determinism.fast_moe_pad")
+
+        def _install_fast_moe(model, cap, **kw):
+            orig = _FakeTEGroupedMLP.forward
+            _FakeTEGroupedMLP.forward = lambda self, *a, **kw: "fast_moe"
+            return orig
+
+        fast_moe_mod.install_fast = _install_fast_moe
+
+        fixed_moe_mod = types.ModuleType("glm_kl0.determinism.fixed_moe")
+
+        def _install_fixed_moe(model, cap, **kw):
+            orig = _FakeTEGroupedMLP.forward
+            _FakeTEGroupedMLP.forward = lambda self, *a, **kw: "fixed_moe"
+            return orig
+
+        fixed_moe_mod.install = _install_fixed_moe
+
+        resp_lp_state = {"installed": False, "triton": None}
+        resp_lp_mod = types.ModuleType("glm_kl0.determinism.resp_logprob")
+
+        def _install_resp_lp(*, use_triton=False):
+            resp_lp_state["installed"] = True
+            resp_lp_state["triton"] = use_triton
+
+        def _uninstall_resp_lp():
+            resp_lp_state["installed"] = False
+            resp_lp_state["triton"] = None
+
+        resp_lp_mod.install = _install_resp_lp
+        resp_lp_mod.uninstall = _uninstall_resp_lp
+
+        mods.update(
+            {
+                "glm_kl0.ops.persistent_dsa": persistent_mod,
+                "glm_kl0.ops.causal_kda": causal_kda_mod,
+                "glm_kl0.ops.fast_dsa": fast_dsa_mod,
+                "glm_kl0.ops.sparse_order": sparse_order_mod,
+                "glm_kl0.determinism.fast_mhc": fast_mhc_mod,
+                "glm_kl0.determinism.mhc_tiles": mhc_tiles_mod,
+                "glm_kl0.determinism.router_tiles": router_tiles_mod,
+                "glm_kl0.determinism.fast_moe_pad": fast_moe_mod,
+                "glm_kl0.determinism.fixed_moe": fixed_moe_mod,
+                "glm_kl0.determinism.resp_logprob": resp_lp_mod,
+            }
+        )
+
+        model = _FakeModel()
+        other_model = _FakeModel()
+        orig_attn_fwd = model.attn_proj.forward
+        orig_mlp_fwd = model.mlp.forward
+        orig_out_fwd = model.output_layer.forward
+        orig_router_gating = model.router.gating
+
+        with tempfile.TemporaryDirectory() as td:
+            import contextlib
+
+            kda_dir = Path(td) / "kda"
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch.dict(sys.modules, mods))
+                import glm_kl0.determinism as det_pkg
+                import glm_kl0.ops as ops_pkg
+
+                stack.enter_context(patch.object(ops_pkg, "causal_kda", causal_kda_mod, create=True))
+                stack.enter_context(patch.object(ops_pkg, "sparse_order", sparse_order_mod, create=True))
+                stack.enter_context(patch.object(det_pkg, "resp_logprob", resp_lp_mod, create=True))
+                # Reload real tiled/indexer_tiles/sparse_output against our fake torch
+                saved_real = {
+                    name: sys.modules.pop(name, None)
+                    for name in (
+                        "glm_kl0.determinism.tiled",
+                        "glm_kl0.determinism.indexer_tiles",
+                        "glm_kl0.determinism.sparse_output",
+                    )
+                }
+                try:
+                    tiled_mod = importlib.import_module("glm_kl0.determinism.tiled")
+                    idx_mod = importlib.import_module("glm_kl0.determinism.indexer_tiles")
+                    so_mod = importlib.import_module("glm_kl0.determinism.sparse_output")
+                    stack.enter_context(patch.object(det_pkg, "tiled", tiled_mod, create=True))
+                    stack.enter_context(patch.object(det_pkg, "indexer_tiles", idx_mod, create=True))
+                    stack.enter_context(patch.object(det_pkg, "sparse_output", so_mod, create=True))
+
+                    def _assert_clean():
+                        self.assertTrue(fake_torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
+                        self.assertIs(sparse_mla.sparse_mla_bwd, native_bwd)
+                        self.assertFalse(kda_state["installed"])
+                        self.assertIs(attn_mod.pooled_indexer_topk, orig_pooled_topk)
+                        self.assertIs(_FakePooledIndexer.forward, orig_indexer_fwd)
+                        self.assertIs(dsa_cache_mod.project, orig_project)
+                        self.assertIs(batched_v2_mod.dsa_project, orig_project)
+                        self.assertIs(graph_dec_mod.dsa_project, orig_project)
+                        self.assertEqual(model.attn_proj.forward, orig_attn_fwd)
+                        self.assertEqual(model.mlp.forward, orig_mlp_fwd)
+                        self.assertEqual(model.output_layer.forward, orig_out_fwd)
+                        self.assertFalse(hasattr(model.attn_proj, "_glm_kl0_raw_forward"))
+                        self.assertFalse(hasattr(model.mlp, "_glm_kl0_raw_forward"))
+                        self.assertFalse(hasattr(model.output_layer, "_glm_kl0_raw_forward"))
+                        self.assertEqual(model.router.gating, orig_router_gating)
+                        self.assertIs(glm5_next_mod.mhc_pre, orig_mhc_pre)
+                        self.assertIs(glm5_next_mod.mhc_post, orig_mhc_post)
+                        self.assertIs(_FakeTEGroupedMLP.forward, orig_moe_fwd)
+                        self.assertIs(slime_model.get_batch, orig_get_batch)
+                        self.assertFalse(resp_lp_state["installed"])
+
+                    # 1. Install P2 -> populate graph cache -> uninstall
+                    r_p2_1 = install_kl0(model, KL0Config.preset("p2"), kda_cache_dir=kda_dir)
+                    self.assertEqual(r_p2_1["tiled_mhc"], "triton_fast_mhc")
+                    self.assertEqual(r_p2_1["stable_dsa_index"], "triton_fast_dsa")
+                    self.assertTrue(r_p2_1["moe_pad"]["fast_eval"])
+                    self.assertIs(batched_v2_mod.dsa_project, dsa_cache_mod.project)
+                    self.assertIs(graph_dec_mod.dsa_project, dsa_cache_mod.project)
+                    self.assertIsNot(dsa_cache_mod.project, orig_project)
+                    self.assertTrue(hasattr(model.attn_proj, "_glm_kl0_raw_forward"))
+                    graph_dec_mod._GRAPH_DECODER_CACHE[(id(model), 4, 128, 4096, True)] = types.SimpleNamespace(
+                        model=model
+                    )
+                    graph_dec_mod._GRAPH_DECODER_CACHE[(id(other_model), 4, 128, 4096, True)] = types.SimpleNamespace(
+                        model=other_model
+                    )
+                    r_p2_1.uninstall()
+                    _assert_clean()
+                    self.assertNotIn((id(model), 4, 128, 4096, True), graph_dec_mod._GRAPH_DECODER_CACHE)
+                    self.assertIn((id(other_model), 4, 128, 4096, True), graph_dec_mod._GRAPH_DECODER_CACHE)
+
+                    # 2. Install compat in same process -> uninstall
+                    r_compat = install_kl0(model, KL0Config.preset("compat"), kda_cache_dir=kda_dir)
+                    self.assertEqual(r_compat["tiled_mhc"], "mhc_tiles")
+                    self.assertEqual(r_compat["stable_dsa_index"], "sparse_order")
+                    self.assertFalse(r_compat["moe_pad"]["fast_eval"])
+                    self.assertFalse(resp_lp_state["triton"])
+                    r_compat.uninstall()
+                    _assert_clean()
+
+                    # 3. Re-install P2 in same process -> uninstall
+                    r_p2_2 = install_kl0(model, KL0Config.preset("p2"), kda_cache_dir=kda_dir)
+                    self.assertEqual(r_p2_2["tiled_mhc"], "triton_fast_mhc")
+                    self.assertEqual(r_p2_2["stable_dsa_index"], "triton_fast_dsa")
+                    self.assertTrue(resp_lp_state["triton"])
+                    r_p2_2.uninstall()
+                    _assert_clean()
+                finally:
+                    for name, prev in saved_real.items():
+                        if prev is not None:
+                            sys.modules[name] = prev
+                        else:
+                            sys.modules.pop(name, None)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ def split_forward(mod, tile: int = 128):
     original = mod.forward
     if not hasattr(mod, "_glm_kl0_raw_forward"):
         mod._glm_kl0_raw_forward = original
+        mod._glm_kl0_tiled_set_raw = True
 
     def tiled(x, *args, **kwargs):
         if x.numel() // x.shape[-1] <= tile:
@@ -20,6 +21,15 @@ def split_forward(mod, tile: int = 128):
 
     mod.forward = tiled
     return original
+
+
+def restore_forward(mod, original) -> None:
+    """Restore ``mod.forward`` and remove any ``_glm_kl0_raw_forward`` added by ``split_forward``."""
+    mod.forward = original
+    if getattr(mod, "_glm_kl0_tiled_set_raw", False):
+        if hasattr(mod, "_glm_kl0_raw_forward"):
+            delattr(mod, "_glm_kl0_raw_forward")
+        delattr(mod, "_glm_kl0_tiled_set_raw")
 
 
 def install(model, mode: str, *, tile: int = 128):

@@ -20,6 +20,21 @@ def parse_bool_env(name: str, default: bool = False) -> bool:
 _flag = parse_bool_env
 
 
+VALID_ROLLOUT_BACKENDS = ("seq", "batched_eager", "piecewise_graph", "native_train")
+
+
+def normalize_rollout_backend(raw: str, *, piecewise_graph_decode: bool = True) -> str:
+    """Normalize backend names and legacy aliases consistently across config and E2E."""
+    key = raw.strip().lower()
+    aliases = {
+        "kl0_batched": "piecewise_graph" if piecewise_graph_decode else "batched_eager",
+        "kl0_seq": "seq",
+        "graph": "piecewise_graph",
+        "eager": "batched_eager",
+    }
+    return aliases.get(key, key)
+
+
 @dataclass(frozen=True)
 class KL0Config:
     """Runtime toggles for strict train-inference KL0 and deterministic training."""
@@ -81,7 +96,7 @@ class KL0Config:
             raise ValueError(f"Unsupported train_moe_pad: {self.train_moe_pad}")
         if self.rollout_moe_pad not in ("fixed", "floor", "active", "bucket", "cap512", "native"):
             raise ValueError(f"Unsupported rollout_moe_pad: {self.rollout_moe_pad}")
-        if self.rollout_backend not in ("seq", "batched_eager", "piecewise_graph"):
+        if self.rollout_backend not in VALID_ROLLOUT_BACKENDS:
             raise ValueError(f"Unsupported rollout_backend: {self.rollout_backend}")
         if self.cache_tile <= 0:
             raise ValueError(f"cache_tile must be positive, got {self.cache_tile}")
@@ -123,9 +138,15 @@ class KL0Config:
         fast_mhc = parse_bool_env("FAST_MHC", p2_opt)
         fast_dsa = parse_bool_env("FAST_DSA", p2_opt)
         piecewise_graph = parse_bool_env("P2_GRAPH", base.piecewise_graph_decode)
+        raw_backend = os.getenv("ROLLOUT_BACKEND", "").strip()
         default_backend = base.rollout_backend
-        if os.getenv("ROLLOUT_BACKEND") is None and not piecewise_graph and default_backend == "piecewise_graph":
+        if not raw_backend and not piecewise_graph and default_backend == "piecewise_graph":
             default_backend = "batched_eager"
+        rollout_backend = (
+            normalize_rollout_backend(raw_backend, piecewise_graph_decode=piecewise_graph)
+            if raw_backend
+            else default_backend
+        )
         raw_mem = os.getenv("MEM_FRACTION", "").strip()
         mem_fraction = float(raw_mem) if raw_mem else base.mem_fraction
         return cls(
@@ -155,7 +176,7 @@ class KL0Config:
             cache_tile=int(os.getenv("TILE", str(base.cache_tile))),
             compact_decode=parse_bool_env("FAST", base.compact_decode),
             reuse_kda_bounds=parse_bool_env("REUSE_BOUNDS", base.reuse_kda_bounds),
-            rollout_backend=os.getenv("ROLLOUT_BACKEND", default_backend),
+            rollout_backend=rollout_backend,
             mem_fraction=mem_fraction,
             triton_pin_mode=os.getenv("PIN", base.triton_pin_mode),
         ).validate()

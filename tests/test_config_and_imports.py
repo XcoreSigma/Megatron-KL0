@@ -63,11 +63,26 @@ class TestConfigAndIntegrity(unittest.TestCase):
         self.assertEqual(compat.rollout_backend, "seq")
 
         with patch.dict(os.environ, {"KL0_PRESET": "compat", "MEM_FRACTION": "0.75"}, clear=False):
+            os.environ.pop("ROLLOUT_BACKEND", None)
             cfg = KL0Config.from_env()
         self.assertFalse(cfg.fast_mhc)
         self.assertFalse(cfg.triton_det_logprob)
         self.assertEqual(cfg.rollout_backend, "seq")
         self.assertAlmostEqual(cfg.mem_fraction, 0.75)
+
+        # P0-1: native_train, P2_GRAPH=0, empty ROLLOUT_BACKEND, and aliases
+        with patch.dict(os.environ, {"ROLLOUT_BACKEND": "native_train"}, clear=False):
+            cfg_native = KL0Config.from_env()
+        self.assertEqual(cfg_native.rollout_backend, "native_train")
+
+        with patch.dict(os.environ, {"P2_GRAPH": "0", "ROLLOUT_BACKEND": ""}, clear=False):
+            os.environ.pop("KL0_PRESET", None)
+            cfg_eager = KL0Config.from_env()
+        self.assertEqual(cfg_eager.rollout_backend, "batched_eager")
+
+        with patch.dict(os.environ, {"ROLLOUT_BACKEND": "kl0_seq"}, clear=False):
+            cfg_alias = KL0Config.from_env()
+        self.assertEqual(cfg_alias.rollout_backend, "seq")
 
         with self.assertRaises(ValueError):
             KL0Config.preset("nonexistent")
