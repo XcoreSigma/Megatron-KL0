@@ -866,6 +866,203 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                         else:
                             sys.modules.pop(name, None)
 
+    def test_indexer_tiles_restores_aliases_first_imported_after_install(self):
+        import importlib
+
+        fake_torch = _fake_torch_module()
+        fake_torch_nn = types.ModuleType("torch.nn")
+        fake_torch_nn.functional = types.SimpleNamespace(linear=lambda x, w: x)
+        fake_torch.nn = fake_torch_nn
+        fake_torch.no_grad = lambda: (lambda fn: fn)
+
+        slime_plugins = types.ModuleType("slime_plugins")
+        slime_models = types.ModuleType("slime_plugins.models")
+        glm5_next_pkg = types.ModuleType("slime_plugins.models.glm5_next")
+        attn_mod = types.ModuleType("slime_plugins.models.glm5_next.attention")
+
+        class _FakePooledIndexer:
+            def forward(self, *a, **kw):
+                return "orig_indexer"
+
+        orig_indexer_fwd = _FakePooledIndexer.forward
+        attn_mod.PooledIndexer = _FakePooledIndexer
+        glm5_next_pkg.attention = attn_mod
+        slime_models.glm5_next = glm5_next_pkg
+        slime_plugins.models = slime_models
+
+        dsa_cache_mod = types.ModuleType("glm_kl0.cache.dsa_cache")
+        orig_project = lambda *a, **kw: "orig_project"
+        dsa_cache_mod.project = orig_project
+
+        mods = {
+            "torch": fake_torch,
+            "torch.nn": fake_torch_nn,
+            "slime_plugins": slime_plugins,
+            "slime_plugins.models": slime_models,
+            "slime_plugins.models.glm5_next": glm5_next_pkg,
+            "slime_plugins.models.glm5_next.attention": attn_mod,
+            "glm_kl0.cache.dsa_cache": dsa_cache_mod,
+        }
+
+        alias_names = (
+            "glm_kl0.cache.compact_dsa",
+            "glm_kl0.cache.batched_cache",
+            "glm_kl0.cache.batched_cache_v2",
+            "glm_kl0.cache.graph_decode",
+        )
+        saved_aliases = {name: sys.modules.pop(name, None) for name in alias_names}
+        saved_idx = sys.modules.pop("glm_kl0.determinism.indexer_tiles", None)
+        try:
+            with patch.dict(sys.modules, mods):
+                idx_mod = importlib.import_module("glm_kl0.determinism.indexer_tiles")
+                undo = idx_mod.install(tile=128)
+                self.assertIsNot(dsa_cache_mod.project, orig_project)
+                patched_project = dsa_cache_mod.project
+
+                # Simulate cache modules being first imported AFTER indexer_tiles.install()
+                # (they bind `from glm_kl0.cache.dsa_cache import project [as dsa_project]`).
+                late_mods = {}
+                for name, attr in (
+                    ("glm_kl0.cache.compact_dsa", "project"),
+                    ("glm_kl0.cache.batched_cache", "dsa_project"),
+                    ("glm_kl0.cache.batched_cache_v2", "dsa_project"),
+                    ("glm_kl0.cache.graph_decode", "dsa_project"),
+                ):
+                    m = types.ModuleType(name)
+                    setattr(m, attr, dsa_cache_mod.project)
+                    sys.modules[name] = m
+                    late_mods[name] = (m, attr)
+
+                undo()
+                self.assertIs(_FakePooledIndexer.forward, orig_indexer_fwd)
+                self.assertIs(dsa_cache_mod.project, orig_project)
+                for name, (m, attr) in late_mods.items():
+                    self.assertIs(
+                        getattr(m, attr),
+                        orig_project,
+                        f"{name}.{attr} still points to patched project after uninstall",
+                    )
+                    self.assertIsNot(getattr(m, attr), patched_project)
+        finally:
+            for name, prev in saved_aliases.items():
+                if prev is not None:
+                    sys.modules[name] = prev
+                else:
+                    sys.modules.pop(name, None)
+            if saved_idx is not None:
+                sys.modules["glm_kl0.determinism.indexer_tiles"] = saved_idx
+            else:
+                sys.modules.pop("glm_kl0.determinism.indexer_tiles", None)
+
+    def test_subinstaller_failures_leave_zero_residual_mutations(self):
+        import importlib
+
+        fake_torch = _fake_torch_module()
+        fake_torch_nn = types.ModuleType("torch.nn")
+        fake_torch_nn.Linear = type("_FakeLinear", (), {})
+        fake_torch_nn.functional = types.SimpleNamespace(linear=lambda x, w: x)
+        fake_torch.nn = fake_torch_nn
+        fake_torch.distributed = types.SimpleNamespace()
+
+        slime_pkg = types.ModuleType("slime")
+        slime_be = types.ModuleType("slime.backends")
+        slime_mu = types.ModuleType("slime.backends.megatron_utils")
+        slime_model = types.ModuleType("slime.backends.megatron_utils.model")
+        slime_loss = types.ModuleType("slime.backends.megatron_utils.loss")
+        slime_utils = types.ModuleType("slime.utils")
+        slime_ppo = types.ModuleType("slime.utils.ppo_utils")
+        orig_get_batch = lambda *a, **kw: {}
+        orig_get_lp = lambda *a, **kw: None
+        orig_all_reduce = lambda *a, **kw: None
+        slime_model.get_batch = orig_get_batch
+        slime_loss.get_log_probs_and_entropy = orig_get_lp
+        slime_ppo._maybe_all_reduce = orig_all_reduce
+        slime_utils.ppo_utils = slime_ppo
+
+        megatron_pkg = types.ModuleType("megatron")
+        megatron_core = types.ModuleType("megatron.core")
+        megatron_core.mpu = types.SimpleNamespace()
+
+        class _NoOutputModel:
+            def named_modules(self):
+                return []
+
+        mods = {
+            "torch": fake_torch,
+            "torch.nn": fake_torch_nn,
+            "torch.distributed": fake_torch.distributed,
+            "slime": slime_pkg,
+            "slime.backends": slime_be,
+            "slime.backends.megatron_utils": slime_mu,
+            "slime.backends.megatron_utils.model": slime_model,
+            "slime.backends.megatron_utils.loss": slime_loss,
+            "slime.utils": slime_utils,
+            "slime.utils.ppo_utils": slime_ppo,
+            "megatron": megatron_pkg,
+            "megatron.core": megatron_core,
+        }
+
+        cfg = KL0Config(
+            dsa_backward="atomic",
+            causal_kda=False,
+            stable_dsa_index=False,
+            tiled_linear=False,
+            tiled_mhc=False,
+            tiled_router=False,
+            tiled_indexer=False,
+            disable_bf16_reduced_precision=True,
+            moe_capacity_rows=0,
+            response_only_logprob=False,
+            sparse_output_layer=True,
+            triton_det_logprob=False,
+            fast_mhc=False,
+            fast_dsa=False,
+            fast_moe_pad=False,
+            piecewise_graph_decode=False,
+            moe_mask_dummy=False,
+        )
+
+        saved_so = sys.modules.pop("glm_kl0.determinism.sparse_output", None)
+        saved_rlp = sys.modules.pop("glm_kl0.determinism.resp_logprob", None)
+        try:
+            with patch.dict(sys.modules, mods):
+                so_mod = importlib.import_module("glm_kl0.determinism.sparse_output")
+                rlp_mod = importlib.import_module("glm_kl0.determinism.resp_logprob")
+                import glm_kl0.determinism as det_pkg
+
+                with patch.object(det_pkg, "sparse_output", so_mod, create=True):
+                    # 1. Model missing output_layer -> fails inside sparse_output.install()
+                    with patch.object(KL0Config, "validate", return_value=cfg):
+                        with self.assertRaisesRegex(AssertionError, "No output_layer module found"):
+                            install_kl0(_NoOutputModel(), config=cfg)
+                    self.assertIs(slime_model.get_batch, orig_get_batch)
+                    self.assertTrue(fake_torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
+
+                # 2. resp_logprob.install(use_triton=True) failing to import det_logprob
+                # must NOT leave ppo_utils._maybe_all_reduce mutated.
+                had_det_attr = hasattr(det_pkg, "det_logprob")
+                orig_det_attr = getattr(det_pkg, "det_logprob", None)
+                if had_det_attr:
+                    delattr(det_pkg, "det_logprob")
+                try:
+                    with patch.dict(sys.modules, {"glm_kl0.determinism.det_logprob": None}):
+                        with self.assertRaises(ImportError):
+                            rlp_mod.install(use_triton=True)
+                finally:
+                    if had_det_attr:
+                        setattr(det_pkg, "det_logprob", orig_det_attr)
+                self.assertIs(slime_ppo._maybe_all_reduce, orig_all_reduce)
+                self.assertIs(slime_loss.get_log_probs_and_entropy, orig_get_lp)
+        finally:
+            if saved_so is not None:
+                sys.modules["glm_kl0.determinism.sparse_output"] = saved_so
+            else:
+                sys.modules.pop("glm_kl0.determinism.sparse_output", None)
+            if saved_rlp is not None:
+                sys.modules["glm_kl0.determinism.resp_logprob"] = saved_rlp
+            else:
+                sys.modules.pop("glm_kl0.determinism.resp_logprob", None)
+
 
 if __name__ == "__main__":
     unittest.main()

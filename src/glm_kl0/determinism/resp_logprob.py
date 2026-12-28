@@ -84,8 +84,6 @@ def install(*, use_triton: bool | None = None):
     from slime.backends.megatron_utils import loss as loss_module
     from slime.utils import ppo_utils
 
-    install_all_reduce_skip()
-
     if use_triton is None:
         from glm_kl0.config import parse_bool_env
 
@@ -97,7 +95,9 @@ def install(*, use_triton: bool | None = None):
 
         triton_fn = det_logprob.calculate_log_probs_and_entropy
 
+    # Resolve all imports and attributes BEFORE mutating any global hooks.
     orig = _ORIG_GET_LOG_PROBS or loss_module.get_log_probs_and_entropy
+    install_all_reduce_skip()
     _ORIG_GET_LOG_PROBS = orig
 
     @functools.wraps(orig)

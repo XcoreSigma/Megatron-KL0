@@ -132,27 +132,19 @@ def uninstall(model, *, unhook_get_batch: bool = True) -> int:
 def install(model, *, tile: int = 128, hook_get_batch: bool = True):
     """Install sparse active-tile forward on ``output_layer`` and hook ``get_batch``."""
     global _TILE, _ORIG_GET_BATCH
-    _TILE = tile
-    clear_state()
 
+    # Validate target modules BEFORE mutating any global hook or module state.
+    output_layers = [mod for name, mod in model.named_modules() if name.endswith(".output_layer")]
+    assert len(output_layers) >= 1, "No output_layer module found on model"
+
+    sm = None
     if hook_get_batch:
         from slime.backends.megatron_utils import model as sm
 
-        if _ORIG_GET_BATCH is None:
-            _ORIG_GET_BATCH = sm.get_batch
-        orig_gb = _ORIG_GET_BATCH
+    _TILE = tile
+    clear_state()
 
-        def wrapped_get_batch(*args, **kwargs):
-            batch = orig_gb(*args, **kwargs)
-            _arm_from_batch(batch, tile)
-            return batch
-
-        sm.get_batch = wrapped_get_batch
-
-    wrapped_count = 0
-    for name, mod in model.named_modules():
-        if not name.endswith(".output_layer"):
-            continue
+    for mod in output_layers:
         # Recover raw unwrapped forward if tiled.split_forward was installed first.
         raw_forward = getattr(mod, "_glm_kl0_raw_forward", mod.forward)
         mod._glm_kl0_raw_forward = raw_forward
@@ -200,7 +192,17 @@ def install(model, *, tile: int = 128, hook_get_batch: bool = True):
             return sparse_tiled
 
         mod.forward = _make_forward(mod, raw_forward)
-        wrapped_count += 1
 
-    assert wrapped_count >= 1, "No output_layer module found on model"
-    return wrapped_count
+    if hook_get_batch:
+        if _ORIG_GET_BATCH is None:
+            _ORIG_GET_BATCH = sm.get_batch
+        orig_gb = _ORIG_GET_BATCH
+
+        def wrapped_get_batch(*args, **kwargs):
+            batch = orig_gb(*args, **kwargs)
+            _arm_from_batch(batch, tile)
+            return batch
+
+        sm.get_batch = wrapped_get_batch
+
+    return len(output_layers)
