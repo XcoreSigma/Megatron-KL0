@@ -50,7 +50,8 @@ glm-kl0/
 │   │   ├── router_tiles.py        # 128-row tiled FP32 MoE router gating
 │   │   ├── indexer_tiles.py       # 128-row tiled FP32 DSA indexer weights_proj & compress_gate
 │   │   ├── dynamic_rows.py        # Optional decode-only row matching control
-│   │   └── triton_pin.py          # Cross-node Triton autotune choice pinning
+│   │   ├── triton_pin.py          # Cross-node Triton autotune choice pinning
+│   │   └── fla_autotune.py        # Cold-cache FLA Triton autotune NB-bucket pinning
 │   ├── rollout/                   # Shared rollout execution, CUDA graphs & KV/state caches
 │   │   ├── backends.py            # Unified rollout engine (piecewise_graph / batched_eager / seq)
 │   │   ├── graph_decode.py        # P2-b: Persistent Piecewise CUDA-Graphed Decode Engine

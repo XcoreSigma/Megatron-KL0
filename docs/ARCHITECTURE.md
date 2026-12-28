@@ -30,7 +30,8 @@ Layer 3 (Kernels):           kernels/{persistent_bwd, persistent_dsa, private_bw
                                       blocked_dsa, causal_kda, fast_dsa, sparse_order,
                                       fast_mhc, det_logprob}.py
 Layer 4 (Determinism):       determinism/{tiled, mhc_tiles, router_tiles, indexer_tiles,
-                                          fixed_moe, fast_moe_pad, dynamic_rows, triton_pin}.py
+                                          fixed_moe, fast_moe_pad, dynamic_rows, triton_pin,
+                                          fla_autotune}.py
 Layer 5 (Rollout):           rollout/{backends, graph_decode, sampling, flex_rollout}.py
                              rollout/cache/{dsa_cache, dsa_pools, compact_dsa, kda_cache,
                                             batched_cache, batched_cache_v2}.py
@@ -100,6 +101,10 @@ Key structural invariants:
    - **DSA**: Caches compressed KV, indexer keys, gates, and completed pool summaries; P2-a packs `B_local <= 128` live tokens into a single 128-row tile with a single batched TileLang `sparse_mla_fwd` launch.
    - **KDA**: Commits FP32 recurrent state strictly at 64-token chunk boundaries (`IS_VARLEN=True`, `safe_gate=False`) and replays only the bounded incomplete tail (`<64` rows) with short-conv history.
    - **P2-b (`graph_decode.py`)**: Captures 6 static body CUDA graphs (separate `body_pool`) plus per-`(layer, seg_len, has_state)` KDA replay/commit graphs (separate `kda_pool`), keeping dynamic EP MoE all-to-all and DSA attention eager between graph segments. During `_capture_graph`, FLA's 4-slot `@tensor_cache` is temporarily disabled (`FLA_DISABLE_TENSOR_CACHE=True`) and `maxsize=None`-cached `cu_seqlens` / `cu_seqlens_cpu` / `chunk_indices` are passed explicitly so graph replays remain valid across `optimizer.step()` updates.
+
+8. **Cold-Cache FLA Triton Autotune Drift Across Sequence-Length Buckets (`determinism/fla_autotune.py`)**
+   - Upstream FLA `l2norm_fwd_kernel` / `layer_norm_gated_fwd_kernel` (and their `_bwd_kernel` counterparts) include sequence-length bucket `NB = triton.cdiv(T, 65536)` in Triton autotuner keys, so decode (`NB=1`) and training (`NB>=3`) autotune independently. On a fresh empty Triton cache, tiny `NB=1` micro-benchmarks (~3 µs) can select a `>= 32 threads/row` config (`BT=8/w=8`, `BT=8/w=16`, `BT=16/w=16`), which changes FP32 `tl.sum(..., axis=1)` reduction order by 1 BF16 ULP relative to the `<= 16 threads/row` configs selected on `NB>=3` and propagates into strict KL0 mismatches (independent of graph vs. eager).
+   - `fla_autotune.py` (`PIN_FLA_AUTOTUNE=1`, enabled by default) pins the 7 config-sensitive FLA `Autotuner` targets to a single canonical bit-exact H200 config (`len(at.configs) == 1`), taking Triton's direct fast path and eliminating both in-process `self.cache` and cross-process disk `.autotune.json` races while preserving bit-exactness with historical H200 trajectories.
 
 ## Known Architectural Assumptions
 

@@ -48,6 +48,8 @@ class KL0Config:
 
     # KDA operator fix: disable FLA safe_gate prefix dependence with head_dim=128 specialization.
     causal_kda: bool = True
+    # Pin FLA Triton autotune configs to reduction-invariant choices across NB buckets & caches.
+    pin_fla_autotune: bool = True
 
     # Stable DSA indexer scoring (128x128 FP32 tiles + stable argsort).
     stable_dsa_index: bool = True
@@ -156,6 +158,7 @@ class KL0Config:
             persistent_workspace_mib=int(os.getenv("PERSISTENT_WORKSPACE_MIB", str(base.persistent_workspace_mib))),
             check_dsa_indices=parse_bool_env("CHECK_DSA_INDICES", base.check_dsa_indices),
             causal_kda=parse_bool_env("CAUSAL_DIAG", base.causal_kda),
+            pin_fla_autotune=parse_bool_env("PIN_FLA_AUTOTUNE", base.pin_fla_autotune),
             stable_dsa_index=parse_bool_env("STABLE_IX", base.stable_dsa_index),
             tiled_linear=parse_bool_env("TILED", base.tiled_linear),
             tiled_mhc=parse_bool_env("MHC_TILES", base.tiled_mhc),

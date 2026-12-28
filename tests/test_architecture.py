@@ -695,6 +695,31 @@ class TestSharedExecutionPaths(unittest.TestCase):
         obs3.uninstall()
         self.assertIs(loss_mod.get_log_probs_and_entropy, _orig_lp)
 
+        # Case 4: write-then-raise setter on optimizer.step must still be rolled back to orig_step.
+        class _WriteThenRaiseStepOptimizer:
+            def __init__(self, orig):
+                self._step = orig
+
+            @property
+            def step(self):
+                return self._step
+
+            @step.setter
+            def step(self, value):
+                self._step = value
+                if value is not _orig_step:
+                    raise RuntimeError("write-then-raise on step")
+
+        wtr_opt = _WriteThenRaiseStepOptimizer(_orig_step)
+        obs4 = TrainingAuditObserver(loss_mod, optimizer=wtr_opt, model=model, snapshot_fn=snap, capture_grads=True)
+        with self.assertRaisesRegex(RuntimeError, "write-then-raise"):
+            obs4.install()
+        self.assertIs(loss_mod.get_log_probs_and_entropy, _orig_lp)
+        self.assertIs(wtr_opt.step, _orig_step)
+        obs4.uninstall()
+        self.assertIs(loss_mod.get_log_probs_and_entropy, _orig_lp)
+        self.assertIs(wtr_opt.step, _orig_step)
+
         # Reinstall with a valid optimizer and uninstall cleanly.
         writable_opt = types.SimpleNamespace(step=_orig_step)
         obs3.optimizer = writable_opt

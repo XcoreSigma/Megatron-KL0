@@ -119,6 +119,13 @@ def install_kl0(
             registry.record_callback("causal_kda", causal_kda.uninstall)
             installed["causal_kda"] = str(target_dir)
 
+        if cfg.pin_fla_autotune:
+            from glm_kl0.determinism import fla_autotune
+
+            pinned_fla, restore_fla = fla_autotune.install()
+            registry.record_callback("fla_autotune", restore_fla)
+            installed["fla_autotune"] = pinned_fla
+
         if cfg.stable_dsa_index:
             if cfg.fast_dsa:
                 from glm_kl0.kernels.fast_dsa import install as install_fast_dsa

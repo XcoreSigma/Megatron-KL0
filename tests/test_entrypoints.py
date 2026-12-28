@@ -80,6 +80,7 @@ def _minimal_dsa_cfg(dsa_backward: str) -> KL0Config:
         persistent_workspace_mib=512,
         check_dsa_indices=False,
         causal_kda=False,
+        pin_fla_autotune=False,
         stable_dsa_index=False,
         tiled_linear=False,
         tiled_mhc=False,
@@ -412,6 +413,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
         cfg = KL0Config(
             dsa_backward="blocked",
             causal_kda=True,
+            pin_fla_autotune=False,
             stable_dsa_index=False,
             tiled_linear=False,
             tiled_mhc=False,
@@ -474,6 +476,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
         cfg = KL0Config(
             dsa_backward="atomic",
             causal_kda=False,
+            pin_fla_autotune=False,
             stable_dsa_index=False,
             tiled_linear=False,
             tiled_mhc=False,
@@ -738,6 +741,19 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
         resp_lp_mod.install = _install_resp_lp
         resp_lp_mod.uninstall = _uninstall_resp_lp
 
+        fla_at_state = {"installed": False}
+        fla_at_mod = types.ModuleType("glm_kl0.determinism.fla_autotune")
+
+        def _install_fla_at():
+            fla_at_state["installed"] = True
+
+            def _restore():
+                fla_at_state["installed"] = False
+
+            return {"fla.modules.l2norm.l2norm_fwd_kernel": "BT: 8, num_warps: 2"}, _restore
+
+        fla_at_mod.install = _install_fla_at
+
         mods.update(
             {
                 "glm_kl0.kernels.persistent_dsa": persistent_mod,
@@ -745,6 +761,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                 "glm_kl0.kernels.fast_dsa": fast_dsa_mod,
                 "glm_kl0.kernels.sparse_order": sparse_order_mod,
                 "glm_kl0.kernels.fast_mhc": fast_mhc_mod,
+                "glm_kl0.determinism.fla_autotune": fla_at_mod,
                 "glm_kl0.determinism.mhc_tiles": mhc_tiles_mod,
                 "glm_kl0.determinism.router_tiles": router_tiles_mod,
                 "glm_kl0.determinism.fast_moe_pad": fast_moe_mod,
@@ -774,6 +791,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                 stack.enter_context(patch.object(kernels_pkg, "fast_dsa", fast_dsa_mod, create=True))
                 stack.enter_context(patch.object(kernels_pkg, "sparse_order", sparse_order_mod, create=True))
                 stack.enter_context(patch.object(kernels_pkg, "fast_mhc", fast_mhc_mod, create=True))
+                stack.enter_context(patch.object(det_pkg, "fla_autotune", fla_at_mod, create=True))
                 stack.enter_context(patch.object(det_pkg, "mhc_tiles", mhc_tiles_mod, create=True))
                 stack.enter_context(patch.object(det_pkg, "router_tiles", router_tiles_mod, create=True))
                 stack.enter_context(patch.object(det_pkg, "fast_moe_pad", fast_moe_mod, create=True))
@@ -801,6 +819,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                         self.assertTrue(fake_torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
                         self.assertIs(sparse_mla.sparse_mla_bwd, native_bwd)
                         self.assertFalse(kda_state["installed"])
+                        self.assertFalse(fla_at_state["installed"])
                         self.assertIs(attn_mod.pooled_indexer_topk, orig_pooled_topk)
                         self.assertIs(_FakePooledIndexer.forward, orig_indexer_fwd)
                         self.assertIsNone(idx_mod.get_active_tile())
@@ -820,6 +839,8 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                     # 1. Install P2 -> populate graph cache -> uninstall
                     r_p2_1 = install_kl0(model, KL0Config.preset("p2"), kda_cache_dir=kda_dir)
                     self.assertEqual(r_p2_1["tiled_mhc"], "triton_fast_mhc")
+                    self.assertTrue(fla_at_state["installed"])
+                    self.assertIn("fla_autotune", r_p2_1)
                     self.assertEqual(r_p2_1["stable_dsa_index"], "triton_fast_dsa")
                     self.assertTrue(r_p2_1["moe_pad"]["fast_eval"])
                     self.assertEqual(idx_mod.get_active_tile(), 128)
@@ -959,6 +980,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
         cfg = KL0Config(
             dsa_backward="atomic",
             causal_kda=False,
+            pin_fla_autotune=False,
             stable_dsa_index=False,
             tiled_linear=False,
             tiled_mhc=False,

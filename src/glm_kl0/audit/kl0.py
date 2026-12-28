@@ -164,21 +164,21 @@ class TrainingAuditObserver:
                 )
             return orig_step(*args, **kw)
 
-        patched_loss = False
-        patched_opt = False
+        attempted_loss = False
+        attempted_opt = False
         try:
+            attempted_loss = True
             self.loss_module.get_log_probs_and_entropy = _observing_get_lp
-            patched_loss = True
             if self.capture_grads:
+                attempted_opt = True
                 self.optimizer.step = _before_update
-                patched_opt = True
         except Exception:
-            if patched_opt and self.optimizer is not None:
+            if attempted_opt and self.optimizer is not None:
                 try:
                     self.optimizer.step = orig_step
                 except Exception:
                     pass
-            if patched_loss:
+            if attempted_loss:
                 try:
                     self.loss_module.get_log_probs_and_entropy = orig_lp
                 except Exception:

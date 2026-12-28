@@ -15,6 +15,7 @@ class TestConfigAndIntegrity(unittest.TestCase):
         self.assertEqual(cfg.train_moe_pad, "floor")
         self.assertEqual(cfg.rollout_moe_pad, "active")
         self.assertTrue(cfg.response_only_logprob)
+        self.assertTrue(cfg.pin_fla_autotune)
         self.assertTrue(cfg.fast_mhc)
         self.assertTrue(cfg.fast_dsa)
         self.assertTrue(cfg.fast_moe_pad)
@@ -29,6 +30,7 @@ class TestConfigAndIntegrity(unittest.TestCase):
             "EXPERT_ROWS": "4096",
             "RESP_ONLY_LP": "0",
             "CAUSAL_DIAG": "false",
+            "PIN_FLA_AUTOTUNE": "0",
             "P2_OPT": "0",
             "P2_GRAPH": "0",
             "FAST_MOE_PAD": "0",
@@ -42,6 +44,7 @@ class TestConfigAndIntegrity(unittest.TestCase):
         self.assertEqual(cfg.moe_capacity_rows, 4096)
         self.assertFalse(cfg.response_only_logprob)
         self.assertFalse(cfg.causal_kda)
+        self.assertFalse(cfg.pin_fla_autotune)
         self.assertFalse(cfg.fast_mhc)
         self.assertFalse(cfg.fast_dsa)
         self.assertFalse(cfg.piecewise_graph_decode)
