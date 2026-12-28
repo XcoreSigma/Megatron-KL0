@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 import torch
 
+from glm_kl0.config import parse_bool_env
+from glm_kl0.determinism import fixed_moe
 from glm_kl0.determinism.fixed_moe import Pack, Unpack, compute_padded_sizes
 
 
@@ -22,7 +24,8 @@ def install_fast(
     """Drop-in replacement for ``fixed_moe.install`` with zero-alloc fast eval path."""
     from megatron.core.transformer.moe.experts import TEGroupedMLP
 
-    assert sum(isinstance(m, TEGroupedMLP) for m in model.modules()) == 1
+    num_moe = sum(isinstance(m, TEGroupedMLP) for m in model.modules())
+    assert num_moe >= 1, "Expected at least one TEGroupedMLP module"
     orig_forward = TEGroupedMLP.forward
     _buf_cache: dict[tuple, torch.Tensor] = {}
 
@@ -49,9 +52,14 @@ def install_fast(
             if self.training
             else (eval_mode or os.getenv("MOE_PAD", "active"))
         )
+        row_stats = parse_bool_env("ROW_STATS", False)
         if mode == "native":
+            if row_stats:
+                fixed_moe.stats.append((self.training, counts, counts))
             return orig_forward(self, permuted_local_hidden_states, tokens_per_expert, permuted_probs, *args, **kwargs)
         sizes = compute_padded_sizes(counts, mode, capacity)
+        if row_stats:
+            fixed_moe.stats.append((self.training, counts, sizes))
 
         if mode in ("active", "floor"):
             dev = permuted_local_hidden_states.device
@@ -105,3 +113,4 @@ def install_fast(
         return torch.cat([p[:n] for n, p in zip(counts, out.split(sizes), strict=True)]), None
 
     TEGroupedMLP.forward = padded
+    return orig_forward

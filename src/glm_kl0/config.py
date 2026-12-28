@@ -66,6 +66,10 @@ class KL0Config:
     cache_tile: int = 128
     compact_decode: bool = True
     reuse_kda_bounds: bool = True
+    rollout_backend: str = "piecewise_graph"
+
+    # Optional runtime GPU memory cap fraction (None -> runtime default).
+    mem_fraction: float | None = None
 
     # Optional cross-node Triton autotune pinning.
     triton_pin_mode: str = ""
@@ -77,40 +81,81 @@ class KL0Config:
             raise ValueError(f"Unsupported train_moe_pad: {self.train_moe_pad}")
         if self.rollout_moe_pad not in ("fixed", "floor", "active", "bucket", "cap512", "native"):
             raise ValueError(f"Unsupported rollout_moe_pad: {self.rollout_moe_pad}")
+        if self.rollout_backend not in ("seq", "batched_eager", "piecewise_graph"):
+            raise ValueError(f"Unsupported rollout_backend: {self.rollout_backend}")
         if self.cache_tile <= 0:
             raise ValueError(f"cache_tile must be positive, got {self.cache_tile}")
         if self.moe_capacity_rows <= 0:
             raise ValueError(f"moe_capacity_rows must be positive, got {self.moe_capacity_rows}")
+        if self.mem_fraction is not None and not (0.0 < self.mem_fraction <= 1.0):
+            raise ValueError(f"mem_fraction must be in (0, 1], got {self.mem_fraction}")
         return self
 
     @classmethod
+    def preset(cls, name: str) -> "KL0Config":
+        """Build a named configuration preset.
+
+        - ``"p2"`` (default): Fastest strict KL0 configuration (Triton mHC/DSA/logprob,
+          fast MoE eval padding, piecewise CUDA-graph batched decode).
+        - ``"compat"``: Bit-exact match to the historical ``train-rows/floor`` reference
+          trajectory (PyTorch mHC tiles, ``sparse_order``, ``fixed_moe``, chunked logprob,
+          sequential dual-cache rollout).
+        """
+        key = name.strip().lower()
+        if key in ("p2", "kl0_p2", "default"):
+            return cls().validate()
+        if key in ("compat", "kl0_compat", "legacy"):
+            return cls(
+                triton_det_logprob=False,
+                fast_mhc=False,
+                fast_dsa=False,
+                fast_moe_pad=False,
+                piecewise_graph_decode=False,
+                moe_mask_dummy=False,
+                rollout_backend="seq",
+            ).validate()
+        raise ValueError(f"Unsupported KL0 preset: {name!r} (expected 'p2' or 'compat')")
+
+    @classmethod
     def from_env(cls) -> "KL0Config":
+        base = cls.preset(os.getenv("KL0_PRESET", "p2"))
+        p2_opt = parse_bool_env("P2_OPT", base.fast_mhc)
+        fast_mhc = parse_bool_env("FAST_MHC", p2_opt)
+        fast_dsa = parse_bool_env("FAST_DSA", p2_opt)
+        piecewise_graph = parse_bool_env("P2_GRAPH", base.piecewise_graph_decode)
+        default_backend = base.rollout_backend
+        if os.getenv("ROLLOUT_BACKEND") is None and not piecewise_graph and default_backend == "piecewise_graph":
+            default_backend = "batched_eager"
+        raw_mem = os.getenv("MEM_FRACTION", "").strip()
+        mem_fraction = float(raw_mem) if raw_mem else base.mem_fraction
         return cls(
-            dsa_backward=os.getenv("DSA_BACKEND", os.getenv("MODE", "persistent")),
-            persistent_ctas=int(os.getenv("PERSISTENT_CTAS", "132")),
-            persistent_threads=int(os.getenv("PERSISTENT_THREADS", "512")),
-            persistent_workspace_mib=int(os.getenv("PERSISTENT_WORKSPACE_MIB", "1200")),
-            check_dsa_indices=_flag("CHECK_DSA_INDICES", True),
-            causal_kda=_flag("CAUSAL_DIAG", True),
-            stable_dsa_index=_flag("STABLE_IX", True),
-            tiled_linear=_flag("TILED", True),
-            tiled_mhc=_flag("MHC_TILES", True),
-            tiled_router=_flag("ROUTER_TILES", True),
-            tiled_indexer=_flag("INDEXER_TILES", True),
-            disable_bf16_reduced_precision=_flag("NO_BF16_RED", True),
-            train_moe_pad=os.getenv("TRAIN_PAD", "floor"),
-            rollout_moe_pad=os.getenv("MOE_PAD", "active"),
-            moe_capacity_rows=int(os.getenv("EXPERT_ROWS", "2048")),
-            response_only_logprob=_flag("RESP_ONLY_LP", True),
-            sparse_output_layer=_flag("SPARSE_OUTPUT", True),
-            triton_det_logprob=_flag("DET_TRITON_LP", True),
-            fast_mhc=_flag("P2_OPT", True),
-            fast_dsa=_flag("P2_OPT", True),
-            fast_moe_pad=_flag("FAST_MOE_PAD", True),
-            piecewise_graph_decode=_flag("P2_GRAPH", True),
-            moe_mask_dummy=_flag("MOE_MASK_DUMMY", True),
-            cache_tile=int(os.getenv("TILE", "128")),
-            compact_decode=_flag("FAST", True),
-            reuse_kda_bounds=_flag("REUSE_BOUNDS", True),
-            triton_pin_mode=os.getenv("PIN", ""),
+            dsa_backward=os.getenv("DSA_BACKEND", os.getenv("MODE", base.dsa_backward)),
+            persistent_ctas=int(os.getenv("PERSISTENT_CTAS", str(base.persistent_ctas))),
+            persistent_threads=int(os.getenv("PERSISTENT_THREADS", str(base.persistent_threads))),
+            persistent_workspace_mib=int(os.getenv("PERSISTENT_WORKSPACE_MIB", str(base.persistent_workspace_mib))),
+            check_dsa_indices=parse_bool_env("CHECK_DSA_INDICES", base.check_dsa_indices),
+            causal_kda=parse_bool_env("CAUSAL_DIAG", base.causal_kda),
+            stable_dsa_index=parse_bool_env("STABLE_IX", base.stable_dsa_index),
+            tiled_linear=parse_bool_env("TILED", base.tiled_linear),
+            tiled_mhc=parse_bool_env("MHC_TILES", base.tiled_mhc),
+            tiled_router=parse_bool_env("ROUTER_TILES", base.tiled_router),
+            tiled_indexer=parse_bool_env("INDEXER_TILES", base.tiled_indexer),
+            disable_bf16_reduced_precision=parse_bool_env("NO_BF16_RED", base.disable_bf16_reduced_precision),
+            train_moe_pad=os.getenv("TRAIN_PAD", base.train_moe_pad),
+            rollout_moe_pad=os.getenv("MOE_PAD", base.rollout_moe_pad),
+            moe_capacity_rows=int(os.getenv("EXPERT_ROWS", str(base.moe_capacity_rows))),
+            response_only_logprob=parse_bool_env("RESP_ONLY_LP", base.response_only_logprob),
+            sparse_output_layer=parse_bool_env("SPARSE_OUTPUT", base.sparse_output_layer),
+            triton_det_logprob=parse_bool_env("DET_TRITON_LP", base.triton_det_logprob),
+            fast_mhc=fast_mhc,
+            fast_dsa=fast_dsa,
+            fast_moe_pad=parse_bool_env("FAST_MOE_PAD", base.fast_moe_pad),
+            piecewise_graph_decode=piecewise_graph,
+            moe_mask_dummy=parse_bool_env("MOE_MASK_DUMMY", base.moe_mask_dummy),
+            cache_tile=int(os.getenv("TILE", str(base.cache_tile))),
+            compact_decode=parse_bool_env("FAST", base.compact_decode),
+            reuse_kda_bounds=parse_bool_env("REUSE_BOUNDS", base.reuse_kda_bounds),
+            rollout_backend=os.getenv("ROLLOUT_BACKEND", default_backend),
+            mem_fraction=mem_fraction,
+            triton_pin_mode=os.getenv("PIN", base.triton_pin_mode),
         ).validate()

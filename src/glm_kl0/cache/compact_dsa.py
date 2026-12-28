@@ -1,4 +1,5 @@
 """Decode with only one live input and aligned dummy rows, using absolute DSA indices."""
+import torch
 from torch.nn import functional as F
 
 from glm_kl0.cache.dsa_cache import LayerCache, NopeDSAttention, RolloutCache, attend, project

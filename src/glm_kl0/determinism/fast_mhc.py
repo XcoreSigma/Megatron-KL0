@@ -293,5 +293,7 @@ def mhc_post_dispatch(y, x, post, residual):
 def install():
     import slime_plugins.models.glm5_next.glm5_next as layer
 
+    orig_pre, orig_post = layer.mhc_pre, layer.mhc_post
     layer.mhc_pre = mhc_pre_dispatch
     layer.mhc_post = mhc_post_dispatch
+    return orig_pre, orig_post

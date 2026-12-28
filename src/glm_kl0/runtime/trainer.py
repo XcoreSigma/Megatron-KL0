@@ -20,7 +20,7 @@ def main():
     from slime.utils.ppo_utils import calculate_log_probs_and_entropy
 
     cfg = KL0Config.from_env()
-    ctx = init_runtime(dsa_backend=cfg.dsa_backward, install_dsa_bwd=False)
+    ctx = init_runtime(dsa_backend=cfg.dsa_backward, mem_fraction=cfg.mem_fraction, install_dsa_bwd=False)
     a, m, opt, sched, models, sm = ctx.args, ctx.model, ctx.optimizer, ctx.scheduler, ctx.models, ctx.sm
     assert a.rollout_temperature == 1 and a.tensor_model_parallel_size == 1
 
@@ -31,8 +31,22 @@ def main():
     steps = int(os.getenv("STEPS", "4"))
     audit = parse_bool_env("AUDIT", False)
     row_stats = parse_bool_env("ROW_STATS", False)
+    online_grpo_mode = parse_bool_env("ONLINE_GRPO", False)
+    checkpoint_mode = parse_bool_env("CHECKPOINT", False) or bool(os.getenv("RESUME", "").strip())
+    checkpoint_step = int(os.getenv("CHECKPOINT_STEP", str(steps)))
     tok = ctx.get_tokenizer()
-    if parse_bool_env("NATURAL", False):
+    grpo_groups = None
+    prompts = None
+    if online_grpo_mode:
+        from glm_kl0.runtime.online_grpo import prepare_groups
+
+        grpo_groups = prepare_groups(
+            tok,
+            steps,
+            prompt_len=int(os.getenv("PROMPT_LIMIT", "2051") or "2051"),
+            data_path=a.prompt_data,
+        )
+    elif parse_bool_env("NATURAL", False):
         prompts = build_natural_prompts(tok, ctx.rank, steps, ctx.save, world_size=ctx.world_size)
     else:
         prompts = [tok.tokenize(json.loads(s)["prompt"][0]["content"])[:80] for s in open(a.prompt_data)]
@@ -41,6 +55,12 @@ def main():
             length = int(raw_limit)
             assert 0 < length <= a.seq_length - n
             prompts = [(p * ((length + len(p) - 1) // len(p)))[:length] for p in prompts]
+
+    start_step = 0
+    if checkpoint_mode:
+        from glm_kl0.runtime.checkpoint import restore_checkpoint
+
+        start_step = restore_checkpoint(ctx)
 
     initial = ctx.snapshot(m.named_parameters())
     ctx.save("initial", initial)
@@ -198,13 +218,27 @@ def main():
     if parse_bool_env("BENCH", False):
         from glm_kl0.bench.timing import run_profile
 
-        run_profile(ctx, sample, make_batch, prompts, n)
+        run_profile(ctx, sample, make_batch, prompts[:steps], n)
+    elif online_grpo_mode:
+        from glm_kl0.runtime.online_grpo import draw_group
+
+        for i in range(start_step, steps):
+            got, adv = draw_group(ctx, i, grpo_groups, tok, sample, n)
+            train_and_verify(i, *got, advantage=adv)
+            if checkpoint_mode and (i + 1) == checkpoint_step:
+                from glm_kl0.runtime.checkpoint import commit_checkpoint
+
+                commit_checkpoint(ctx, i + 1)
     elif parse_bool_env("FLEX", False):
-        for i in range(steps):
+        for i in range(start_step, steps):
             got = run_flex_step(ctx, i, prompts[i], sample, make_batch)
             train_and_verify(i, *got)
+            if checkpoint_mode and (i + 1) == checkpoint_step:
+                from glm_kl0.runtime.checkpoint import commit_checkpoint
+
+                commit_checkpoint(ctx, i + 1)
     else:
-        for i in range(steps):
+        for i in range(start_step, steps):
             got = sample_step(
                 m,
                 sample,
@@ -218,6 +252,10 @@ def main():
                 args=a,
             )
             train_and_verify(i, *got)
+            if checkpoint_mode and (i + 1) == checkpoint_step:
+                from glm_kl0.runtime.checkpoint import commit_checkpoint
+
+                commit_checkpoint(ctx, i + 1)
 
     dist.barrier()
     dist.destroy_process_group()

@@ -3,10 +3,7 @@ from __future__ import annotations
 
 import json
 import os
-import torch
-import torch.distributed as dist
 
-from glm_kl0.cache.sampling import sample_step
 from glm_kl0.runtime.dist_setup import RuntimeContext
 
 
@@ -34,6 +31,10 @@ def prepare_groups(tok, steps: int, *, prompt_len: int = 2051, data_path: str | 
 
 
 def draw_group(ctx: RuntimeContext, step: int, groups, tok, sample, n: int):
+    import torch
+    import torch.distributed as dist
+    from glm_kl0.cache.sampling import sample_step
+
     traces = []
     outputs = []
     for gid in range(step * 2, step * 2 + 2):

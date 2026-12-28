@@ -4,6 +4,8 @@ import torch
 
 def split_forward(mod, tile: int = 128):
     original = mod.forward
+    if not hasattr(mod, "_glm_kl0_raw_forward"):
+        mod._glm_kl0_raw_forward = original
 
     def tiled(x, *args, **kwargs):
         if x.numel() // x.shape[-1] <= tile:
@@ -17,17 +19,20 @@ def split_forward(mod, tile: int = 128):
         return torch.cat(chunks, dim)
 
     mod.forward = tiled
+    return original
 
 
 def install(model, mode: str, *, tile: int = 128):
+    originals = []
     for k, v in model.named_modules():
         if mode == "attn" and ".self_attention." in k and isinstance(v, torch.nn.Linear):
-            split_forward(v, tile=tile)
+            originals.append((v, split_forward(v, tile=tile)))
         if mode == "rest" and (
             (k.endswith(".mlp") and type(v).__name__ == "MLP") or k.endswith(".output_layer")
         ):
-            split_forward(v, tile=tile)
+            originals.append((v, split_forward(v, tile=tile)))
         if mode == "mlp" and k.endswith(".mlp") and type(v).__name__ == "MLP":
-            split_forward(v, tile=tile)
+            originals.append((v, split_forward(v, tile=tile)))
         if mode == "output" and k.endswith(".output_layer"):
-            split_forward(v, tile=tile)
+            originals.append((v, split_forward(v, tile=tile)))
+    return originals

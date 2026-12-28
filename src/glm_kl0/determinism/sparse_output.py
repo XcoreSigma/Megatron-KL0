@@ -99,6 +99,36 @@ def _arm_from_batch(batch: dict[str, Any], tile: int) -> None:
         _PENDING_LAYOUT = compute_layout(totals, resps, tile=tile)
 
 
+def get_raw_forward(mod):
+    """Return the unwrapped ``output_layer.forward`` recorded during installation."""
+    return getattr(mod, "_glm_kl0_raw_forward", mod.forward)
+
+
+def uninstall(model, *, unhook_get_batch: bool = True) -> int:
+    """Restore ``output_layer.forward`` and ``slime.backends.megatron_utils.model.get_batch``."""
+    global _ORIG_GET_BATCH
+    restored = 0
+    if unhook_get_batch and _ORIG_GET_BATCH is not None:
+        from slime.backends.megatron_utils import model as sm
+
+        sm.get_batch = _ORIG_GET_BATCH
+        _ORIG_GET_BATCH = None
+        restored += 1
+
+    if model is not None:
+        for name, mod in model.named_modules():
+            if not name.endswith(".output_layer"):
+                continue
+            raw_fn = getattr(mod, "_glm_kl0_raw_forward", None)
+            if raw_fn is not None:
+                mod.forward = raw_fn
+                delattr(mod, "_glm_kl0_raw_forward")
+                restored += 1
+
+    clear_state()
+    return restored
+
+
 def install(model, *, tile: int = 128, hook_get_batch: bool = True):
     """Install sparse active-tile forward on ``output_layer`` and hook ``get_batch``."""
     global _TILE, _ORIG_GET_BATCH

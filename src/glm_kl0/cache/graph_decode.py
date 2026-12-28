@@ -75,7 +75,15 @@ def _capture_graph(fn, pool, stream):
 class PiecewiseGraphDecoder:
     """Persistent piecewise CUDA-graph runner bound to fixed-address rollout cache buffers."""
 
-    def __init__(self, model, batch_size: int, tile: int = 128, max_seq_len: int = 4096):
+    def __init__(
+        self,
+        model,
+        batch_size: int,
+        tile: int = 128,
+        max_seq_len: int = 4096,
+        *,
+        mask_dummy: bool | None = None,
+    ):
         from slime_plugins.models.glm5_next import attention as g5n_attn
 
         self.model = model
@@ -89,7 +97,9 @@ class PiecewiseGraphDecoder:
         self.kda_pool = torch.cuda.graph_pool_handle()
         self._cap_stream = torch.cuda.Stream(device=self.dev)
 
-        self.cache = BatchedDualRolloutV2(model, batch_size=batch_size, tile=tile, max_seq_len=max_seq_len)
+        self.cache = BatchedDualRolloutV2(
+            model, batch_size=batch_size, tile=tile, max_seq_len=max_seq_len, mask_dummy=mask_dummy
+        )
         self.layers = list(self.gpt.decoder.layers)
         assert len(self.layers) == 4
         kda_map = {c.layer: c for c in self.cache.kda_layers}
@@ -311,7 +321,9 @@ class PiecewiseGraphDecoder:
             h = g5n.mhc_post(self.moe_out, self.h_streams, self.post_f[3], self.res_f[3])
             h = h.unflatten(-1, (L3.hf_config.hc_mult, -1)).float().mean(-2).to(h.dtype)
             h = self.gpt.decoder.final_layernorm(h)
-            out_fn = getattr(self.gpt.output_layer, "_glm_kl0_raw_forward", self.gpt.output_layer)
+            from glm_kl0.determinism.sparse_output import get_raw_forward
+
+            out_fn = get_raw_forward(self.gpt.output_layer)
             logits, _ = out_fn(h)
             self.logits_buf.copy_(logits.transpose(0, 1))
 
@@ -517,14 +529,23 @@ class _GraphRolloutContext:
         self.cache._orig_routes.clear()
 
 
-_GRAPH_DECODER_CACHE: dict[tuple[int, int, int, int], PiecewiseGraphDecoder] = {}
+_GRAPH_DECODER_CACHE: dict[tuple[int, int, int, int, bool | None], PiecewiseGraphDecoder] = {}
 
 
-def get_graph_decoder(model, batch_size: int, tile: int = 128, max_seq_len: int = 4096) -> PiecewiseGraphDecoder:
+def get_graph_decoder(
+    model,
+    batch_size: int,
+    tile: int = 128,
+    max_seq_len: int = 4096,
+    *,
+    mask_dummy: bool | None = None,
+) -> PiecewiseGraphDecoder:
     cap = max(4096, (max_seq_len + 1023) // 1024 * 1024)
-    key = (id(model), batch_size, tile, cap)
+    key = (id(model), batch_size, tile, cap, mask_dummy)
     dec = _GRAPH_DECODER_CACHE.get(key)
     if dec is None:
-        dec = PiecewiseGraphDecoder(model, batch_size=batch_size, tile=tile, max_seq_len=cap)
+        dec = PiecewiseGraphDecoder(
+            model, batch_size=batch_size, tile=tile, max_seq_len=cap, mask_dummy=mask_dummy
+        )
         _GRAPH_DECODER_CACHE[key] = dec
     return dec

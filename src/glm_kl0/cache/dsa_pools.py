@@ -28,10 +28,25 @@ def select(cache, p, end, capacity):
         cache.data["pool"][done:count].copy_(new)
         cache.record["pools"] = count
     if parse_bool_env("STABLE_IX", True):
-        from glm_kl0.ops.sparse_order import indices
-
         keys = cache.data["pool"][:count] if count else k[:0]
-        out = indices(p["iq"][:1], keys, p["weights"][:1], torch.tensor([end], device=device), size, top)
+        pos = torch.tensor([end], device=device)
+        if getattr(pooled_indexer_topk, "__name__", "") == "triton_pooled_indexer_topk":
+            from glm_kl0.ops.fast_dsa import select_indices_from_scores, triton_indexer_scores
+
+            if count:
+                scores = triton_indexer_scores(
+                    p["iq"][:1].unsqueeze(0),
+                    keys.unsqueeze(0),
+                    p["weights"][:1].unsqueeze(0),
+                    count,
+                )[0]
+            else:
+                scores = torch.empty((1, 0), dtype=torch.float32, device=device)
+            out = select_indices_from_scores(scores, pos, size, top)
+        else:
+            from glm_kl0.ops.sparse_order import indices
+
+            out = indices(p["iq"][:1], keys, p["weights"][:1], pos, size, top)
     else:
         width = (top + size - 1 + 63) // 64 * 64
         out = torch.full((1, 1, width), -1, dtype=torch.int32, device=device)

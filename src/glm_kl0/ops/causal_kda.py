@@ -8,7 +8,28 @@ from pathlib import Path
 import sys
 
 
+_ORIG_TOKEN_PARALLEL = None
+_ORIG_CHUNK_KDA = None
+
+
+def uninstall() -> bool:
+    global _ORIG_TOKEN_PARALLEL, _ORIG_CHUNK_KDA
+    if _ORIG_TOKEN_PARALLEL is None and _ORIG_CHUNK_KDA is None:
+        return False
+    from fla.ops.kda import chunk_intra
+    from slime_plugins.models.glm5_next import attention
+
+    if _ORIG_TOKEN_PARALLEL is not None:
+        chunk_intra.chunk_kda_fwd_intra_token_parallel = _ORIG_TOKEN_PARALLEL
+        _ORIG_TOKEN_PARALLEL = None
+    if _ORIG_CHUNK_KDA is not None:
+        attention.chunk_kda = _ORIG_CHUNK_KDA
+        _ORIG_CHUNK_KDA = None
+    return True
+
+
 def install(directory: Path):
+    global _ORIG_TOKEN_PARALLEL, _ORIG_CHUNK_KDA
     from fla.ops.kda import chunk_intra, chunk_intra_token_parallel
     from slime_plugins.models.glm5_next import attention
 
@@ -23,8 +44,11 @@ def install(directory: Path):
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
+    if _ORIG_TOKEN_PARALLEL is None:
+        _ORIG_TOKEN_PARALLEL = chunk_intra.chunk_kda_fwd_intra_token_parallel
     chunk_intra.chunk_kda_fwd_intra_token_parallel = mod.chunk_kda_fwd_intra_token_parallel
-    orig = attention.chunk_kda
+    orig = _ORIG_CHUNK_KDA or attention.chunk_kda
+    _ORIG_CHUNK_KDA = orig
 
     def causal_diag(*args, **kw):
         assert kw["use_gate_in_kernel"] and kw["lower_bound"] == -5.0 and kw["safe_gate"]

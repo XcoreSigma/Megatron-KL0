@@ -147,6 +147,12 @@ def install():
     from slime_plugins.models.glm5_next import attention
     from glm_kl0.cache import dsa_cache, dsa_pools
 
+    originals = (
+        (attention, "pooled_indexer_topk", attention.pooled_indexer_topk),
+        (dsa_cache, "pooled_indexer_topk", dsa_cache.pooled_indexer_topk),
+        (dsa_pools, "pooled_indexer_topk", dsa_pools.pooled_indexer_topk),
+    )
     attention.pooled_indexer_topk = dsa_cache.pooled_indexer_topk = dsa_pools.pooled_indexer_topk = (
         triton_pooled_indexer_topk
     )
+    return originals

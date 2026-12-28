@@ -7,10 +7,6 @@ import os
 from pathlib import Path
 import random
 
-import numpy as np
-import torch
-import torch.distributed as dist
-
 from glm_kl0.runtime.dist_setup import RuntimeContext
 
 
@@ -24,6 +20,8 @@ def configure_checkpointing(ctx: RuntimeContext) -> None:
 
 
 def capture_state(ctx: RuntimeContext, step: int) -> dict:
+    import numpy as np
+    import torch
     from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
 
     return dict(
@@ -64,6 +62,8 @@ def restore_checkpoint(ctx: RuntimeContext) -> int:
 
 
 def commit_checkpoint(ctx: RuntimeContext, step: int) -> None:
+    import torch.distributed as dist
+
     a = ctx.args
     a.save = str(ctx.run_dir / "checkpoint")
     a.iteration = step

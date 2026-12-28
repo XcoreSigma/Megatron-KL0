@@ -48,6 +48,30 @@ class TestConfigAndIntegrity(unittest.TestCase):
         self.assertFalse(cfg.fast_moe_pad)
         self.assertFalse(cfg.moe_mask_dummy)
 
+    def test_presets_and_env(self):
+        p2 = KL0Config.preset("p2")
+        self.assertTrue(p2.fast_mhc and p2.fast_dsa and p2.fast_moe_pad and p2.triton_det_logprob)
+        self.assertEqual(p2.rollout_backend, "piecewise_graph")
+
+        compat = KL0Config.preset("compat")
+        self.assertFalse(compat.fast_mhc)
+        self.assertFalse(compat.fast_dsa)
+        self.assertFalse(compat.fast_moe_pad)
+        self.assertFalse(compat.triton_det_logprob)
+        self.assertFalse(compat.piecewise_graph_decode)
+        self.assertFalse(compat.moe_mask_dummy)
+        self.assertEqual(compat.rollout_backend, "seq")
+
+        with patch.dict(os.environ, {"KL0_PRESET": "compat", "MEM_FRACTION": "0.75"}, clear=False):
+            cfg = KL0Config.from_env()
+        self.assertFalse(cfg.fast_mhc)
+        self.assertFalse(cfg.triton_det_logprob)
+        self.assertEqual(cfg.rollout_backend, "seq")
+        self.assertAlmostEqual(cfg.mem_fraction, 0.75)
+
+        with self.assertRaises(ValueError):
+            KL0Config.preset("nonexistent")
+
     def test_invalid_config_rejected(self):
         with self.assertRaises(ValueError):
             KL0Config(dsa_backward="unknown").validate()
@@ -55,13 +79,51 @@ class TestConfigAndIntegrity(unittest.TestCase):
             KL0Config(train_moe_pad="bad").validate()
         with self.assertRaises(ValueError):
             KL0Config(cache_tile=0).validate()
+        with self.assertRaises(ValueError):
+            KL0Config(rollout_backend="bad").validate()
+        with self.assertRaises(ValueError):
+            KL0Config(mem_fraction=1.5).validate()
 
     def test_all_python_sources_parse_cleanly(self):
         repo_root = Path(__file__).resolve().parent.parent
         py_files = list((repo_root / "src").rglob("*.py")) + list((repo_root / "tests").rglob("*.py"))
         self.assertGreaterEqual(len(py_files), 20)
+        checked_mods = (
+            "torch",
+            "os",
+            "F",
+            "tl",
+            "triton",
+            "dist",
+            "math",
+            "json",
+            "re",
+            "time",
+            "np",
+            "Path",
+            "blake3",
+            "sys",
+            "functools",
+        )
         for path in py_files:
-            ast.parse(path.read_text(), filename=str(path))
+            tree = ast.parse(path.read_text(), filename=str(path))
+            imports: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        imports.add(alias.asname or alias.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        imports.add(alias.asname or alias.name)
+            used = {
+                node.value.id
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in checked_mods
+            }
+            missing = sorted(used - imports)
+            self.assertEqual(missing, [], f"{path} references {missing} without importing them")
 
 
 if __name__ == "__main__":

@@ -30,49 +30,59 @@ def tiled_fp32_linear(x: torch.Tensor, weight: torch.Tensor, tile: int = 128) ->
     return torch.cat([F.linear(xi.float(), w_f) for xi in x.split(tile, dim=0)], dim=0)
 
 
-def install(tile: int = 128) -> None:
-    """Patch PooledIndexer.forward and dsa_cache.project to tile weights_proj in 128-row chunks."""
+def install(tile: int = 128):
+    """Patch PooledIndexer.forward and dsa_cache.project to tile weights_proj in 128-row chunks.
+
+    Returns a callable that restores all modified attributes.
+    """
     from slime_plugins.models.glm5_next import attention as glm_attn
 
     PooledIndexer = glm_attn.PooledIndexer
-    if getattr(PooledIndexer, "_weights_tiled_installed", False):
-        return
+    restorers = []
+    if not getattr(PooledIndexer, "_weights_tiled_installed", False):
 
-    @torch.no_grad()
-    def _tiled_indexer_forward(self, x, q, packed_seq_params, cp_group):
-        index_q = self.wq_b(q).view(-1, self.heads, self.dim)
-        index_k = self.k_norm(self.wk(x))
-        weights = tiled_fp32_linear(x, self.weights_proj.weight, tile=tile) * (self.heads * self.dim) ** -0.5
-        gates = (
-            F.linear(x, self.index_kpool_compress_gate)
-            if x.shape[0] <= tile
-            else torch.cat(
-                [F.linear(xi, self.index_kpool_compress_gate) for xi in x.split(tile, dim=0)],
-                dim=0,
+        @torch.no_grad()
+        def _tiled_indexer_forward(self, x, q, packed_seq_params, cp_group):
+            index_q = self.wq_b(q).view(-1, self.heads, self.dim)
+            index_k = self.k_norm(self.wk(x))
+            weights = tiled_fp32_linear(x, self.weights_proj.weight, tile=tile) * (self.heads * self.dim) ** -0.5
+            gates = (
+                F.linear(x, self.index_kpool_compress_gate)
+                if x.shape[0] <= tile
+                else torch.cat(
+                    [F.linear(xi, self.index_kpool_compress_gate) for xi in x.split(tile, dim=0)],
+                    dim=0,
+                )
             )
-        )
-        cp_size = cp_group.size() if cp_group is not None else 1
-        cp_rank = cp_group.rank() if cp_group is not None else 0
-        if cp_size > 1:
-            pooled_inputs = glm_attn.gather_from_sequence_parallel_region(
-                torch.cat([index_k, gates], dim=-1), group=cp_group
+            cp_size = cp_group.size() if cp_group is not None else 1
+            cp_rank = cp_group.rank() if cp_group is not None else 0
+            if cp_size > 1:
+                pooled_inputs = glm_attn.gather_from_sequence_parallel_region(
+                    torch.cat([index_k, gates], dim=-1), group=cp_group
+                )
+                index_k, gates = pooled_inputs.chunk(2, dim=-1)
+            return glm_attn.pooled_indexer_topk(
+                index_q,
+                index_k,
+                weights,
+                gates,
+                self.index_kpool_compress_ape,
+                packed_seq_params.cu_seqlens_q,
+                self.topk,
+                self.pool_size,
+                query_start=cp_rank * x.shape[0],
             )
-            index_k, gates = pooled_inputs.chunk(2, dim=-1)
-        return glm_attn.pooled_indexer_topk(
-            index_q,
-            index_k,
-            weights,
-            gates,
-            self.index_kpool_compress_ape,
-            packed_seq_params.cu_seqlens_q,
-            self.topk,
-            self.pool_size,
-            query_start=cp_rank * x.shape[0],
-        )
 
-    PooledIndexer._orig_forward = PooledIndexer.forward
-    PooledIndexer.forward = _tiled_indexer_forward
-    PooledIndexer._weights_tiled_installed = True
+        orig_fwd = PooledIndexer.forward
+        PooledIndexer._orig_forward = orig_fwd
+        PooledIndexer.forward = _tiled_indexer_forward
+        PooledIndexer._weights_tiled_installed = True
+
+        def _restore_indexer():
+            PooledIndexer.forward = orig_fwd
+            PooledIndexer._weights_tiled_installed = False
+
+        restorers.append(_restore_indexer)
 
     # Also patch dsa_cache.project and batched_cache.dsa_project if importable.
     for mod_name in ("dsa_cache", "glm_kl0.cache.dsa_cache"):
@@ -113,9 +123,11 @@ def install(tile: int = 128) -> None:
             return _tiled_project
 
         new_proj = _make_project(mod)
-        mod._orig_project = mod.project
+        orig_proj = mod.project
+        mod._orig_project = orig_proj
         mod.project = new_proj
         mod._weights_tiled_installed = True
+        alias_originals = []
         # Update already-imported aliases in compact / batched_cache if present.
         for alias_mod_name, attr in (
             ("compact", "project"),
@@ -126,6 +138,21 @@ def install(tile: int = 128) -> None:
             try:
                 am = __import__(alias_mod_name, fromlist=[attr])
                 if hasattr(am, attr):
+                    alias_originals.append((am, attr, getattr(am, attr)))
                     setattr(am, attr, new_proj)
             except ImportError:
                 pass
+
+        def _restore_mod(m=mod, orig=orig_proj, aliases=alias_originals):
+            for am, attr, prev in aliases:
+                setattr(am, attr, prev)
+            m.project = orig
+            m._weights_tiled_installed = False
+
+        restorers.append(_restore_mod)
+
+    def _uninstall():
+        while restorers:
+            restorers.pop()()
+
+    return _uninstall

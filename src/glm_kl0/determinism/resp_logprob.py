@@ -185,3 +185,22 @@ def install(*, use_triton: bool | None = None):
 
     loss_module.get_log_probs_and_entropy = response_only
     return orig
+
+
+def uninstall() -> bool:
+    """Restore ``loss_module.get_log_probs_and_entropy`` and ``ppo_utils._maybe_all_reduce``."""
+    global _ORIG_GET_LOG_PROBS, _ORIG_ALL_REDUCE
+    restored = False
+    if _ORIG_GET_LOG_PROBS is not None:
+        from slime.backends.megatron_utils import loss as loss_module
+
+        loss_module.get_log_probs_and_entropy = _ORIG_GET_LOG_PROBS
+        _ORIG_GET_LOG_PROBS = None
+        restored = True
+    if _ORIG_ALL_REDUCE is not None:
+        from slime.utils import ppo_utils
+
+        ppo_utils._maybe_all_reduce = _ORIG_ALL_REDUCE
+        _ORIG_ALL_REDUCE = None
+        restored = True
+    return restored

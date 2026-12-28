@@ -210,6 +210,81 @@ class TestDsaBwdObserver(unittest.TestCase):
         self.assertEqual(ctx.dsa_bwd_calls, [128])
         self.assertEqual(recorded, [("native", 128)])
 
+    def test_install_kl0_uninstall_roundtrip_preserves_observer(self):
+        recorded = []
+
+        def native_fn(q, *a, **kw):
+            recorded.append(("native", q.shape[0]))
+            return "native"
+
+        def fake_blocked(q, *a, **kw):
+            recorded.append(("blocked", q.shape[0]))
+            return "blocked"
+
+        fake_blocked_mod = types.ModuleType("glm_kl0.ops.blocked_dsa")
+        fake_blocked_mod.blocked = fake_blocked
+        mods, sparse_mla = _fake_sparse_mla_modules(native_fn)
+        fake_torch = _fake_torch_module()
+        mods["torch"] = fake_torch
+        mods["glm_kl0.ops.blocked_dsa"] = fake_blocked_mod
+
+        ctx = _make_ctx()
+        cfg = _minimal_dsa_cfg("blocked")
+        with patch.dict(sys.modules, mods):
+            attach_dsa_bwd_observer(ctx, sparse_mla_module=sparse_mla)
+            with patch.object(KL0Config, "validate", return_value=cfg):
+                report = install_kl0(model=None, config=cfg)
+            self.assertEqual(report["dsa_backward"], "blocked")
+            self.assertFalse(fake_torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
+            self.assertIn("sparse_mla.sparse_mla_bwd", report.patched_sites)
+
+            self.assertEqual(sparse_mla.sparse_mla_bwd(_FakeQ(128)), "blocked")
+            restored = report.uninstall()
+            self.assertGreaterEqual(restored, 2)
+            self.assertTrue(report.uninstalled)
+            self.assertEqual(report.uninstall(), 0)
+            self.assertTrue(fake_torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
+
+            # Observer stays attached and now dispatches to the restored native kernel
+            self.assertEqual(sparse_mla.sparse_mla_bwd(_FakeQ(256)), "native")
+
+        self.assertEqual(ctx.dsa_bwd_calls, [128, 256])
+        self.assertEqual(recorded, [("blocked", 128), ("native", 256)])
+
+
+class TestE2EAndRuntimeHelpers(unittest.TestCase):
+    def test_parse_cases_and_resolve_backend(self):
+        from glm_kl0.bench.e2e import parse_cases, resolve_backend
+
+        self.assertEqual(parse_cases("16:4, 512:64"), [(16, 4), (512, 64)])
+        with self.assertRaises(ValueError):
+            parse_cases("bad")
+        with self.assertRaises(ValueError):
+            parse_cases("0:4")
+
+        p2_cfg = KL0Config.preset("p2")
+        compat_cfg = KL0Config.preset("compat")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ROLLOUT_BACKEND", None)
+            os.environ.pop("E2E_MODE", None)
+            self.assertEqual(resolve_backend(p2_cfg), "piecewise_graph")
+            self.assertEqual(resolve_backend(compat_cfg), "seq")
+
+        with patch.dict(os.environ, {"ROLLOUT_BACKEND": "piecewise_graph"}, clear=False):
+            with self.assertRaises(ValueError):
+                resolve_backend(compat_cfg)
+
+        with patch.dict(os.environ, {"E2E_MODE": "kl0_seq"}, clear=False):
+            os.environ.pop("ROLLOUT_BACKEND", None)
+            self.assertEqual(resolve_backend(p2_cfg), "seq")
+
+    def test_online_grpo_edit_distance(self):
+        from glm_kl0.runtime.online_grpo import edit_distance
+
+        self.assertEqual(edit_distance("42", "42"), 0)
+        self.assertEqual(edit_distance("kitten", "sitting"), 3)
+        self.assertEqual(edit_distance("", "abc"), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
