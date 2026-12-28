@@ -1,5 +1,8 @@
 """Fixed 128-row tiles at module boundaries for sequence-length invariance."""
-import torch
+try:
+    import torch
+except ImportError:
+    torch = None
 
 
 def split_forward(mod, tile: int = 128):
@@ -21,6 +24,11 @@ def split_forward(mod, tile: int = 128):
 
     mod.forward = tiled
     return original
+
+
+def get_raw_forward(mod):
+    """Return the un-tiled forward callable if ``mod`` was wrapped by ``split_forward``."""
+    return getattr(mod, "_glm_kl0_raw_forward", mod.forward)
 
 
 def restore_forward(mod, original) -> None:

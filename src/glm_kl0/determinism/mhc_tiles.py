@@ -10,7 +10,9 @@ def project(x, w):
 
 
 def install():
-    import slime_plugins.models.glm5_next.glm5_next as layer
+    from glm_kl0.integrations import glm5
+
+    layer = glm5.get_glm5_layer_module()
 
     original = layer.mhc_pre
     src = inspect.getsource(original)

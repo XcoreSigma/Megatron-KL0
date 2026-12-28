@@ -10,7 +10,9 @@ import re
 import time
 
 from glm_kl0.config import parse_bool_env
-from glm_kl0.runtime.dist_setup import RuntimeContext
+from glm_kl0.integrations import glm5
+from glm_kl0.integrations.megatron import RuntimeContext
+from glm_kl0.integrations.slime import get_slime_loss_module
 
 
 PROFILE_FORBIDDEN_FLAGS = ("ROW_STATS", "AUDIT", "CHECK_LAYERS", "SHADOW", "FIXED")
@@ -136,9 +138,10 @@ class Trace:
     def install(self, ctx: RuntimeContext):
         import torch.distributed as dist
         from megatron.core.pipeline_parallel import schedules
-        from slime.backends.megatron_utils import loss as loss_module
-        from slime_plugins.models.glm5_next import attention
-        from slime_plugins.models.glm5_next.attention import NopeDSAttention
+
+        loss_module = get_slime_loss_module()
+        attention = glm5.get_glm5_attention_module()
+        NopeDSAttention = attention.NopeDSAttention
 
         m, opt, sm, cfg = ctx.model, ctx.optimizer, ctx.sm, ctx.model_config
         self.wrap(schedules, "backward_step", "bw.schedule")
@@ -193,8 +196,8 @@ def run_profile(ctx: RuntimeContext, sample, make_batch, prompts, n: int):
     check_profile_env()
     import torch
     import torch.distributed as dist
-    from glm_kl0.cache.compact_dsa import CompactDSA
-    from glm_kl0.cache.kda_cache import KdaRollout
+    from glm_kl0.rollout.cache.compact_dsa import CompactDSA
+    from glm_kl0.rollout.cache.kda_cache import KdaRollout
     tr = Trace()
     tr.install(ctx)
     rows = []

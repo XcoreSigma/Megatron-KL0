@@ -23,41 +23,59 @@ glm-kl0/
 ├── src/glm_kl0/
 │   ├── config.py                  # KL0Config dataclass, presets ("p2" | "compat"), parse_bool_env
 │   ├── patch_registry.py          # Centralized monkeypatch registry & InstallReport.uninstall()
-│   ├── __init__.py                # One-call runtime installer: install_kl0(model, cfg)
-│   ├── ops/                       # Operator patches & deterministic kernels
+│   ├── installer.py               # Runtime patch orchestrator: install_kl0, install_dsa_backward
+│   ├── __init__.py                # Thin public facade exporting KL0Config, install_kl0, ...
+│   ├── audit/                     # Pure hashing & unified KL0 comparison/reduction
+│   │   ├── hashing.py             # BLAKE3/SHA-256 tensor/param/grad/Adam digests
+│   │   └── kl0.py                 # TrainingAuditObserver, compare_logprobs, reduce_kl0_stats
+│   ├── integrations/              # Upstream adapters (GLM-5 / slime / Megatron-LM)
+│   │   ├── glm5.py                # PooledIndexer / KDA / DSA / mHC / MoE adapters
+│   │   ├── slime.py               # slime get_batch / logprob / loss adapters
+│   │   └── megatron.py            # Megatron runtime init & DSA backward observer
+│   ├── kernels/                   # Deterministic TileLang & Triton kernels
 │   │   ├── persistent_bwd.py      # TileLang Persistent CTA Sparse MLA backward kernel
 │   │   ├── persistent_dsa.py      # PyTorch wrapper, index validation & workspace mgmt
 │   │   ├── blocked_dsa.py         # Ordered Triton reduction + blocked DSA reference
 │   │   ├── private_bwd.py         # Blocked DSA TileLang kernel (reference)
 │   │   ├── causal_kda.py          # FLA KDA prefix-causal fix (head_dim=128 specialization)
 │   │   ├── sparse_order.py        # Fixed 128x128 FP32 DSA indexer scoring & stable argsort
-│   │   └── fast_dsa.py            # P2: Deterministic IEEE FP32 Triton DSA indexer (52x faster)
-│   ├── determinism/               # Numerical alignment guards & training optimizations
+│   │   ├── fast_dsa.py            # P2: Deterministic IEEE FP32 Triton DSA indexer (52x faster)
+│   │   ├── fast_mhc.py            # P2: Fused Triton 20-iter Sinkhorn mhc_pre / mhc_post (6.5x)
+│   │   └── det_logprob.py         # P0+: Batch-size-invariant Triton logprob + entropy kernel
+│   ├── determinism/               # Numerical alignment policies & padding guards
 │   │   ├── fixed_moe.py           # Deterministic MoE bucketing (active / floor) + Pack/Unpack
 │   │   ├── fast_moe_pad.py        # P2: Zero-alloc, zero-D2H-sync eval path for TEGroupedMLP
-│   │   ├── tiled.py               # 128-row tiled Linear / Dense MLP / output_layer
+│   │   ├── tiled.py               # 128-row tiled Linear / Dense MLP / output_layer + raw forward
 │   │   ├── mhc_tiles.py           # 128-row tiled FP32 mHC projection
-│   │   ├── fast_mhc.py            # P2: Fused Triton 20-iter Sinkhorn mhc_pre / mhc_post (6.5x)
 │   │   ├── router_tiles.py        # 128-row tiled FP32 MoE router gating
 │   │   ├── indexer_tiles.py       # 128-row tiled FP32 DSA indexer weights_proj & compress_gate
-│   │   ├── resp_logprob.py        # P0: Response-only LP_CHUNK=1 logprob + TP=1 all_reduce skip
-│   │   ├── sparse_output.py       # P1: Sparse active-tile output_layer (skips 77%-91% tiles)
-│   │   ├── det_logprob.py         # P0+: Batch-size-invariant Triton logprob + entropy kernel
 │   │   ├── dynamic_rows.py        # Optional decode-only row matching control
 │   │   └── triton_pin.py          # Cross-node Triton autotune choice pinning
-│   ├── cache/                     # Dual-cache Megatron incremental rollout
-│   │   ├── dsa_cache.py           # DSA KV cache base
-│   │   ├── compact_dsa.py         # Single-live-token CompactDSA decode
-│   │   ├── batched_cache.py       # P1: BatchedDualRollout (packs B_local<=128 into 1 decode tile)
-│   │   ├── batched_cache_v2.py    # P2-a: Zero-alloc KDA + single-launch Triton/TileLang DSA
+│   ├── rollout/                   # Shared rollout execution, CUDA graphs & KV/state caches
+│   │   ├── backends.py            # Unified rollout engine (piecewise_graph / batched_eager / seq)
 │   │   ├── graph_decode.py        # P2-b: Persistent Piecewise CUDA-Graphed Decode Engine
-│   │   ├── dsa_pools.py           # Incremental DSA index pool selection
-│   │   ├── kda_cache.py           # KDA 64-token block-boundary state & short-conv cache
-│   │   └── sampling.py            # Rollout context & shadow check helpers
-│   ├── runtime/                   # Distributed training, flex rollout, online GRPO & checkpointing
-│   └── bench/                     # Public P2 E2E runner (e2e.py), CUDA event profiling & analysis
+│   │   ├── sampling.py            # Rollout context & shadow check helpers
+│   │   ├── flex_rollout.py        # Variable-length / staggered rollout helpers
+│   │   └── cache/                 # Dual-cache incremental rollout implementations
+│   │       ├── dsa_cache.py       # DSA KV cache base & dynamic indexer/projection hooks
+│   │       ├── compact_dsa.py     # Single-live-token CompactDSA decode
+│   │       ├── batched_cache.py   # P1: BatchedDualRollout (B_local<=128 into 1 decode tile)
+│   │       ├── batched_cache_v2.py# P2-a: Zero-alloc KDA + single-launch Triton/TileLang DSA
+│   │       ├── dsa_pools.py       # Incremental DSA index pool selection
+│   │       └── kda_cache.py       # KDA 64-token block-boundary state & short-conv cache
+│   ├── training/                  # Training optimizations, shared step loop & trainer CLI
+│   │   ├── resp_logprob.py        # P0: Response-only LP_CHUNK=1 logprob + TP=1 all_reduce skip
+│   │   ├── sparse_output.py       # P1: Sparse active-tile output_layer (skips 77%-91% tiles)
+│   │   ├── step.py                # Shared batch builder & Megatron train-step helper
+│   │   ├── prompts.py             # Prompt loading & token pool utilities
+│   │   ├── online_grpo.py         # Online GRPO proxy reward & group selection
+│   │   ├── checkpoint.py          # Native torch_dist checkpoint save/resume
+│   │   ├── runtime.py             # Training runtime bootstrap
+│   │   └── trainer.py             # Canonical trainer CLI (python -m glm_kl0.training.trainer)
+│   ├── bench/                     # Public P2 E2E runner (e2e.py), CUDA event profiling & analysis
+│   └── ops/, cache/, runtime/     # Single-identity backward-compatible legacy shims
 ├── scripts/                       # Launch scripts: run_e2e.sh, run_kl0.sh, run_profile.sh
-├── tests/                         # Pure-Python CPU regression tests + GPU verification
+├── tests/                         # Pure-Python CPU regression, AST DAG & GPU verification tests
 └── docs/                          # Architecture overview & milestone reports
 ```
 
@@ -159,7 +177,7 @@ bash scripts/run_profile.sh
 ## Current Scope & Known Boundaries
 
 - Verified on single-node H200 (4 GPUs, EP4, TP/PP/CP=1, BF16) with 4-layer real HF weights (3 KDA + 1 DSA, 288 experts) and 8-layer random-init weights (checkpoint resume & cross-node Triton pin).
-- `PiecewiseGraphDecoder` (`cache/graph_decode.py`) currently targets the verified 4-layer layout (3 KDA + 1 DSA/MoE) with synchronous fixed-length batched decode (`B_local <= 128`).
+- `PiecewiseGraphDecoder` (`rollout/graph_decode.py`) currently targets the verified 4-layer layout (3 KDA + 1 DSA/MoE) with synchronous fixed-length batched decode (`B_local <= 128`).
 - `resp_logprob.py` (P0) + `sparse_output.py` (P1) passed full 16-step end-to-end parameter/gradient/Adam bit-exact audit vs `train-rows/floor` ([train_accel.md](docs/reports/train_accel.md)); the `compat` preset (`KL0_PRESET=compat`, `seq` backend) has been verified on self-KL0 (`16:4`), while `det_logprob.py` + `indexer_tiles.py` + P2-b `PiecewiseGraphDecoder` passed **1,079,424/1,079,424** strict KL0 positions (`R=16..1024, B=4..512`, both capture and post-`opt.step()` replay).
 - Next milestones: unknown-EOS continuous batching over `PiecewiseGraphDecoder`, multi-node / full 45-layer generalization, and FP8 deterministic decode investigation.
 - See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed design rationale.

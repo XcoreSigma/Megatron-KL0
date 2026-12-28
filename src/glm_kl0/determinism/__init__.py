@@ -1,10 +1,11 @@
-"""Numerical alignment guards and KL0 training optimizations."""
+"""Numerical alignment policies for sequence-length and batch-size invariance."""
 __all__ = [
+    "dynamic_rows",
+    "fast_moe_pad",
     "fixed_moe",
-    "tiled",
+    "indexer_tiles",
     "mhc_tiles",
     "router_tiles",
-    "resp_logprob",
-    "dynamic_rows",
+    "tiled",
     "triton_pin",
 ]

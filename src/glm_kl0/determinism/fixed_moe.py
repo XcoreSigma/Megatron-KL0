@@ -72,7 +72,9 @@ class Unpack(torch.autograd.Function):
 
 
 def install(model, capacity: int, *, train_mode: str = "floor", eval_mode: str = "active"):
-    from megatron.core.transformer.moe.experts import TEGroupedMLP
+    from glm_kl0.integrations.megatron import get_te_grouped_mlp_cls
+
+    TEGroupedMLP = get_te_grouped_mlp_cls()
 
     num_moe = sum(isinstance(m, TEGroupedMLP) for m in model.modules())
     assert num_moe >= 1, "Expected at least one TEGroupedMLP module"

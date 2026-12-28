@@ -54,7 +54,7 @@ torchrun \
   --master-addr=127.0.0.1 \
   --master-port="${PORT:-39721}" \
   --nproc-per-node="${NPROC:-4}" \
-  -m glm_kl0.runtime.trainer "${MODEL_ARGS[@]}" \
+  -m glm_kl0.training.trainer "${MODEL_ARGS[@]}" \
   --debug-train-only --actor-num-nodes 1 --actor-num-gpus-per-node "${NPROC:-4}" \
   --hf-checkpoint "$HF_CHECKPOINT" --megatron-to-hf-mode raw --seed 42 \
   --prompt-data "$PROMPT_DATA" --input-key prompt --label-key label \

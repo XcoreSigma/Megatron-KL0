@@ -1,4 +1,10 @@
-"""Operator patches and deterministic kernels for GLM-5.3-Flash."""
-from glm_kl0.ops import causal_kda, sparse_order
-
-__all__ = ["causal_kda", "sparse_order"]
+"""Backward-compatibility package aliasing ``glm_kl0.kernels``."""
+__all__ = [
+    "blocked_dsa",
+    "causal_kda",
+    "fast_dsa",
+    "persistent_bwd",
+    "persistent_dsa",
+    "private_bwd",
+    "sparse_order",
+]

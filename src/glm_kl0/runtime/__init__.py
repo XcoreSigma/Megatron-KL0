@@ -1,9 +1,9 @@
-"""Runtime setup, rollout-training loop, checkpointing, and online GRPO helpers."""
+"""Backward-compatibility package aliasing ``glm_kl0.training`` and ``glm_kl0.rollout``."""
 __all__ = [
+    "checkpoint",
     "dist_setup",
-    "trainer",
     "flex_rollout",
     "online_grpo",
-    "checkpoint",
     "prompts",
+    "trainer",
 ]

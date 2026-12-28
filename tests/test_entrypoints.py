@@ -1,16 +1,21 @@
-"""Pure-Python regression tests for entrypoint env parsing, profiling checks, and DSA bwd observation."""
+"""Pure-Python regression tests for entrypoint env parsing, profiling checks, and install lifecycle."""
 from __future__ import annotations
 
+import contextlib
+import importlib
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import patch
 
 from glm_kl0 import KL0Config, install_kl0, parse_bool_env
 from glm_kl0.bench.timing import PROFILE_FORBIDDEN_FLAGS, check_profile_env
-from glm_kl0.runtime.dist_setup import RuntimeContext, attach_dsa_bwd_observer
+from glm_kl0.integrations.megatron import RuntimeContext, attach_dsa_bwd_observer
 
 
 class _FakeQ:
@@ -136,18 +141,20 @@ class TestDsaBwdObserver(unittest.TestCase):
             recorded.append(("persistent", q.shape[0], kw))
             return "persistent"
 
-        fake_persistent_mod = types.ModuleType("glm_kl0.ops.persistent_dsa")
+        fake_persistent_mod = types.ModuleType("glm_kl0.kernels.persistent_dsa")
         fake_persistent_mod.persistent = fake_persistent
         mods, sparse_mla = _fake_sparse_mla_modules(native_fn)
         mods["torch"] = _fake_torch_module()
-        mods["glm_kl0.ops.persistent_dsa"] = fake_persistent_mod
+        mods["glm_kl0.kernels.persistent_dsa"] = fake_persistent_mod
 
         ctx = _make_ctx()
         cfg = _minimal_dsa_cfg("persistent")
         with patch.dict(sys.modules, mods):
-            # Disable moe_capacity_rows check via config; call install_kl0 directly without validate() rejecting 0
-            with patch.object(KL0Config, "validate", return_value=cfg):
-                install_kl0(model=None, config=cfg)
+            import glm_kl0.kernels as kernels_pkg
+
+            with patch.object(kernels_pkg, "persistent_dsa", fake_persistent_mod, create=True):
+                with patch.object(KL0Config, "validate", return_value=cfg):
+                    install_kl0(model=None, config=cfg)
             attach_dsa_bwd_observer(ctx, sparse_mla_module=sparse_mla)
             out = sparse_mla.sparse_mla_bwd(_FakeQ(256))
 
@@ -170,18 +177,21 @@ class TestDsaBwdObserver(unittest.TestCase):
             recorded.append(("blocked", q.shape[0]))
             return "blocked"
 
-        fake_blocked_mod = types.ModuleType("glm_kl0.ops.blocked_dsa")
+        fake_blocked_mod = types.ModuleType("glm_kl0.kernels.blocked_dsa")
         fake_blocked_mod.blocked = fake_blocked
         mods, sparse_mla = _fake_sparse_mla_modules(native_fn)
         mods["torch"] = _fake_torch_module()
-        mods["glm_kl0.ops.blocked_dsa"] = fake_blocked_mod
+        mods["glm_kl0.kernels.blocked_dsa"] = fake_blocked_mod
 
         ctx = _make_ctx()
         cfg = _minimal_dsa_cfg("blocked")
         with patch.dict(sys.modules, mods):
+            import glm_kl0.kernels as kernels_pkg
+
             attach_dsa_bwd_observer(ctx, sparse_mla_module=sparse_mla)
-            with patch.object(KL0Config, "validate", return_value=cfg):
-                install_kl0(model=None, config=cfg)
+            with patch.object(kernels_pkg, "blocked_dsa", fake_blocked_mod, create=True):
+                with patch.object(KL0Config, "validate", return_value=cfg):
+                    install_kl0(model=None, config=cfg)
             out = sparse_mla.sparse_mla_bwd(_FakeQ(512))
 
         self.assertEqual(out, "blocked")
@@ -221,19 +231,22 @@ class TestDsaBwdObserver(unittest.TestCase):
             recorded.append(("blocked", q.shape[0]))
             return "blocked"
 
-        fake_blocked_mod = types.ModuleType("glm_kl0.ops.blocked_dsa")
+        fake_blocked_mod = types.ModuleType("glm_kl0.kernels.blocked_dsa")
         fake_blocked_mod.blocked = fake_blocked
         mods, sparse_mla = _fake_sparse_mla_modules(native_fn)
         fake_torch = _fake_torch_module()
         mods["torch"] = fake_torch
-        mods["glm_kl0.ops.blocked_dsa"] = fake_blocked_mod
+        mods["glm_kl0.kernels.blocked_dsa"] = fake_blocked_mod
 
         ctx = _make_ctx()
         cfg = _minimal_dsa_cfg("blocked")
         with patch.dict(sys.modules, mods):
+            import glm_kl0.kernels as kernels_pkg
+
             attach_dsa_bwd_observer(ctx, sparse_mla_module=sparse_mla)
-            with patch.object(KL0Config, "validate", return_value=cfg):
-                report = install_kl0(model=None, config=cfg)
+            with patch.object(kernels_pkg, "blocked_dsa", fake_blocked_mod, create=True):
+                with patch.object(KL0Config, "validate", return_value=cfg):
+                    report = install_kl0(model=None, config=cfg)
             self.assertEqual(report["dsa_backward"], "blocked")
             self.assertFalse(fake_torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
             self.assertIn("sparse_mla.sparse_mla_bwd", report.patched_sites)
@@ -279,8 +292,6 @@ class TestE2EAndRuntimeHelpers(unittest.TestCase):
             self.assertEqual(resolve_backend(p2_cfg), "seq")
 
     def test_build_prompt_pool_guards_and_sizing(self):
-        import json
-
         from glm_kl0.bench.e2e import build_prompt_pool
 
         # P0-2: empty lines / zero tokens must raise instead of looping forever
@@ -301,9 +312,6 @@ class TestE2EAndRuntimeHelpers(unittest.TestCase):
         self.assertTrue(all(len(p) == 8 for p in prompts))
 
     def test_run_e2e_sh_env_resolution(self):
-        import subprocess
-        import tempfile
-
         repo_root = Path(__file__).resolve().parent.parent
         script = repo_root / "scripts" / "run_e2e.sh"
 
@@ -366,7 +374,7 @@ class TestE2EAndRuntimeHelpers(unittest.TestCase):
             self.assertNotIn("--deterministic-mode", res_native["ARGS"])
 
     def test_online_grpo_edit_distance(self):
-        from glm_kl0.runtime.online_grpo import edit_distance
+        from glm_kl0.training.online_grpo import edit_distance
 
         self.assertEqual(edit_distance("42", "42"), 0)
         self.assertEqual(edit_distance("kitten", "sitting"), 3)
@@ -375,8 +383,6 @@ class TestE2EAndRuntimeHelpers(unittest.TestCase):
 
 class TestInstallLifecycleAndRollback(unittest.TestCase):
     def test_mid_install_failure_rolls_back_earlier_patches(self):
-        import tempfile
-
         def native_fn(q, *a, **kw):
             return "native"
 
@@ -390,18 +396,18 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
         mods["torch.nn"] = fake_torch_nn
 
         # Force a runtime failure after allow_bf16_reduced_precision_reduction and dsa_backward are mutated.
-        failing_kda = types.ModuleType("glm_kl0.ops.causal_kda")
+        failing_kda = types.ModuleType("glm_kl0.kernels.causal_kda")
 
         def _boom(_cache_dir):
             raise RuntimeError("boom during causal_kda.install")
 
         failing_kda.install = _boom
         failing_kda.uninstall = lambda: None
-        mods["glm_kl0.ops.causal_kda"] = failing_kda
+        mods["glm_kl0.kernels.causal_kda"] = failing_kda
 
-        fake_blocked_mod = types.ModuleType("glm_kl0.ops.blocked_dsa")
+        fake_blocked_mod = types.ModuleType("glm_kl0.kernels.blocked_dsa")
         fake_blocked_mod.blocked = lambda q, *a, **kw: "blocked"
-        mods["glm_kl0.ops.blocked_dsa"] = fake_blocked_mod
+        mods["glm_kl0.kernels.blocked_dsa"] = fake_blocked_mod
 
         cfg = KL0Config(
             dsa_backward="blocked",
@@ -425,9 +431,11 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             with patch.dict(sys.modules, mods):
-                import glm_kl0.ops as ops_pkg
+                import glm_kl0.kernels as kernels_pkg
 
-                with patch.object(ops_pkg, "causal_kda", failing_kda, create=True):
+                with patch.object(kernels_pkg, "causal_kda", failing_kda, create=True), patch.object(
+                    kernels_pkg, "blocked_dsa", fake_blocked_mod, create=True
+                ):
                     with patch.object(KL0Config, "validate", return_value=cfg):
                         with self.assertRaisesRegex(RuntimeError, "boom during causal_kda.install"):
                             install_kl0(model=None, config=cfg, kda_cache_dir=Path(td) / "kda")
@@ -437,9 +445,6 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
         self.assertIs(sparse_mla.sparse_mla_bwd, native_fn)
 
     def test_triton_pin_uninstall_restores_autotuner(self):
-        import json
-        import tempfile
-
         class _FakeJIT:
             pass
 
@@ -500,9 +505,6 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                 self.assertIs(_FakeAutotuner.check_disk_cache, orig_check_disk_cache)
 
     def test_p2_compat_p2_roundtrip_and_cleanup(self):
-        import importlib
-        import tempfile
-
         fake_torch = _fake_torch_module()
 
         class _FakeLinear:
@@ -628,15 +630,8 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
             }
         )
 
-        # Fake cache modules (dsa_cache + batched_cache_v2 + graph_decode with cache clear)
-        dsa_cache_mod = types.ModuleType("glm_kl0.cache.dsa_cache")
-        orig_project = lambda *a, **kw: "orig_project"
-        dsa_cache_mod.project = orig_project
-        dsa_cache_mod.pooled_indexer_topk = orig_pooled_topk
-        batched_v2_mod = types.ModuleType("glm_kl0.cache.batched_cache_v2")
-        batched_v2_mod.dsa_project = orig_project
-        graph_dec_mod = types.ModuleType("glm_kl0.cache.graph_decode")
-        graph_dec_mod.dsa_project = orig_project
+        # Fake canonical rollout.graph_decode with cache clear
+        graph_dec_mod = types.ModuleType("glm_kl0.rollout.graph_decode")
         graph_dec_mod._GRAPH_DECODER_CACHE = {}
 
         def _fake_clear_cache(target_model=None):
@@ -654,24 +649,18 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
             return len(keys)
 
         graph_dec_mod.clear_graph_decoder_cache = _fake_clear_cache
-        mods.update(
-            {
-                "glm_kl0.cache.dsa_cache": dsa_cache_mod,
-                "glm_kl0.cache.batched_cache_v2": batched_v2_mod,
-                "glm_kl0.cache.graph_decode": graph_dec_mod,
-            }
-        )
+        mods["glm_kl0.rollout.graph_decode"] = graph_dec_mod
 
         # Stub GPU-only patch modules while keeping REAL tiled.py, indexer_tiles.py, sparse_output.py
-        persistent_mod = types.ModuleType("glm_kl0.ops.persistent_dsa")
+        persistent_mod = types.ModuleType("glm_kl0.kernels.persistent_dsa")
         persistent_mod.persistent = lambda q, *a, **kw: "persistent"
 
         kda_state = {"installed": False}
-        causal_kda_mod = types.ModuleType("glm_kl0.ops.causal_kda")
+        causal_kda_mod = types.ModuleType("glm_kl0.kernels.causal_kda")
         causal_kda_mod.install = lambda _d: kda_state.__setitem__("installed", True)
         causal_kda_mod.uninstall = lambda: kda_state.__setitem__("installed", False)
 
-        fast_dsa_mod = types.ModuleType("glm_kl0.ops.fast_dsa")
+        fast_dsa_mod = types.ModuleType("glm_kl0.kernels.fast_dsa")
 
         def _install_fast_dsa():
             origs = ((attn_mod, "pooled_indexer_topk", attn_mod.pooled_indexer_topk),)
@@ -680,7 +669,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
 
         fast_dsa_mod.install = _install_fast_dsa
 
-        sparse_order_mod = types.ModuleType("glm_kl0.ops.sparse_order")
+        sparse_order_mod = types.ModuleType("glm_kl0.kernels.sparse_order")
 
         def _install_sparse_order():
             origs = ((attn_mod, "pooled_indexer_topk", attn_mod.pooled_indexer_topk),)
@@ -689,7 +678,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
 
         sparse_order_mod.install = _install_sparse_order
 
-        fast_mhc_mod = types.ModuleType("glm_kl0.determinism.fast_mhc")
+        fast_mhc_mod = types.ModuleType("glm_kl0.kernels.fast_mhc")
 
         def _install_fast_mhc():
             op, oq = glm5_next_mod.mhc_pre, glm5_next_mod.mhc_post
@@ -736,7 +725,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
         fixed_moe_mod.install = _install_fixed_moe
 
         resp_lp_state = {"installed": False, "triton": None}
-        resp_lp_mod = types.ModuleType("glm_kl0.determinism.resp_logprob")
+        resp_lp_mod = types.ModuleType("glm_kl0.training.resp_logprob")
 
         def _install_resp_lp(*, use_triton=False):
             resp_lp_state["installed"] = True
@@ -751,16 +740,16 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
 
         mods.update(
             {
-                "glm_kl0.ops.persistent_dsa": persistent_mod,
-                "glm_kl0.ops.causal_kda": causal_kda_mod,
-                "glm_kl0.ops.fast_dsa": fast_dsa_mod,
-                "glm_kl0.ops.sparse_order": sparse_order_mod,
-                "glm_kl0.determinism.fast_mhc": fast_mhc_mod,
+                "glm_kl0.kernels.persistent_dsa": persistent_mod,
+                "glm_kl0.kernels.causal_kda": causal_kda_mod,
+                "glm_kl0.kernels.fast_dsa": fast_dsa_mod,
+                "glm_kl0.kernels.sparse_order": sparse_order_mod,
+                "glm_kl0.kernels.fast_mhc": fast_mhc_mod,
                 "glm_kl0.determinism.mhc_tiles": mhc_tiles_mod,
                 "glm_kl0.determinism.router_tiles": router_tiles_mod,
                 "glm_kl0.determinism.fast_moe_pad": fast_moe_mod,
                 "glm_kl0.determinism.fixed_moe": fixed_moe_mod,
-                "glm_kl0.determinism.resp_logprob": resp_lp_mod,
+                "glm_kl0.training.resp_logprob": resp_lp_mod,
             }
         )
 
@@ -772,34 +761,41 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
         orig_router_gating = model.router.gating
 
         with tempfile.TemporaryDirectory() as td:
-            import contextlib
-
             kda_dir = Path(td) / "kda"
 
             with contextlib.ExitStack() as stack:
                 stack.enter_context(patch.dict(sys.modules, mods))
                 import glm_kl0.determinism as det_pkg
-                import glm_kl0.ops as ops_pkg
+                import glm_kl0.kernels as kernels_pkg
+                import glm_kl0.training as train_pkg
 
-                stack.enter_context(patch.object(ops_pkg, "causal_kda", causal_kda_mod, create=True))
-                stack.enter_context(patch.object(ops_pkg, "sparse_order", sparse_order_mod, create=True))
-                stack.enter_context(patch.object(det_pkg, "resp_logprob", resp_lp_mod, create=True))
+                stack.enter_context(patch.object(kernels_pkg, "persistent_dsa", persistent_mod, create=True))
+                stack.enter_context(patch.object(kernels_pkg, "causal_kda", causal_kda_mod, create=True))
+                stack.enter_context(patch.object(kernels_pkg, "fast_dsa", fast_dsa_mod, create=True))
+                stack.enter_context(patch.object(kernels_pkg, "sparse_order", sparse_order_mod, create=True))
+                stack.enter_context(patch.object(kernels_pkg, "fast_mhc", fast_mhc_mod, create=True))
+                stack.enter_context(patch.object(det_pkg, "mhc_tiles", mhc_tiles_mod, create=True))
+                stack.enter_context(patch.object(det_pkg, "router_tiles", router_tiles_mod, create=True))
+                stack.enter_context(patch.object(det_pkg, "fast_moe_pad", fast_moe_mod, create=True))
+                stack.enter_context(patch.object(det_pkg, "fixed_moe", fixed_moe_mod, create=True))
+                stack.enter_context(patch.object(train_pkg, "resp_logprob", resp_lp_mod, create=True))
+
                 # Reload real tiled/indexer_tiles/sparse_output against our fake torch
                 saved_real = {
                     name: sys.modules.pop(name, None)
                     for name in (
                         "glm_kl0.determinism.tiled",
                         "glm_kl0.determinism.indexer_tiles",
-                        "glm_kl0.determinism.sparse_output",
+                        "glm_kl0.training.sparse_output",
                     )
                 }
                 try:
                     tiled_mod = importlib.import_module("glm_kl0.determinism.tiled")
                     idx_mod = importlib.import_module("glm_kl0.determinism.indexer_tiles")
-                    so_mod = importlib.import_module("glm_kl0.determinism.sparse_output")
+                    so_mod = importlib.import_module("glm_kl0.training.sparse_output")
                     stack.enter_context(patch.object(det_pkg, "tiled", tiled_mod, create=True))
                     stack.enter_context(patch.object(det_pkg, "indexer_tiles", idx_mod, create=True))
-                    stack.enter_context(patch.object(det_pkg, "sparse_output", so_mod, create=True))
+                    stack.enter_context(patch.object(train_pkg, "sparse_output", so_mod, create=True))
 
                     def _assert_clean():
                         self.assertTrue(fake_torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
@@ -807,9 +803,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                         self.assertFalse(kda_state["installed"])
                         self.assertIs(attn_mod.pooled_indexer_topk, orig_pooled_topk)
                         self.assertIs(_FakePooledIndexer.forward, orig_indexer_fwd)
-                        self.assertIs(dsa_cache_mod.project, orig_project)
-                        self.assertIs(batched_v2_mod.dsa_project, orig_project)
-                        self.assertIs(graph_dec_mod.dsa_project, orig_project)
+                        self.assertIsNone(idx_mod.get_active_tile())
                         self.assertEqual(model.attn_proj.forward, orig_attn_fwd)
                         self.assertEqual(model.mlp.forward, orig_mlp_fwd)
                         self.assertEqual(model.output_layer.forward, orig_out_fwd)
@@ -828,9 +822,8 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                     self.assertEqual(r_p2_1["tiled_mhc"], "triton_fast_mhc")
                     self.assertEqual(r_p2_1["stable_dsa_index"], "triton_fast_dsa")
                     self.assertTrue(r_p2_1["moe_pad"]["fast_eval"])
-                    self.assertIs(batched_v2_mod.dsa_project, dsa_cache_mod.project)
-                    self.assertIs(graph_dec_mod.dsa_project, dsa_cache_mod.project)
-                    self.assertIsNot(dsa_cache_mod.project, orig_project)
+                    self.assertEqual(idx_mod.get_active_tile(), 128)
+                    self.assertIsNot(_FakePooledIndexer.forward, orig_indexer_fwd)
                     self.assertTrue(hasattr(model.attn_proj, "_glm_kl0_raw_forward"))
                     graph_dec_mod._GRAPH_DECODER_CACHE[(id(model), 4, 128, 4096, True)] = types.SimpleNamespace(
                         model=model
@@ -849,6 +842,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                     self.assertEqual(r_compat["stable_dsa_index"], "sparse_order")
                     self.assertFalse(r_compat["moe_pad"]["fast_eval"])
                     self.assertFalse(resp_lp_state["triton"])
+                    self.assertEqual(idx_mod.get_active_tile(), 128)
                     r_compat.uninstall()
                     _assert_clean()
 
@@ -857,6 +851,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                     self.assertEqual(r_p2_2["tiled_mhc"], "triton_fast_mhc")
                     self.assertEqual(r_p2_2["stable_dsa_index"], "triton_fast_dsa")
                     self.assertTrue(resp_lp_state["triton"])
+                    self.assertEqual(idx_mod.get_active_tile(), 128)
                     r_p2_2.uninstall()
                     _assert_clean()
                 finally:
@@ -866,9 +861,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                         else:
                             sys.modules.pop(name, None)
 
-    def test_indexer_tiles_restores_aliases_first_imported_after_install(self):
-        import importlib
-
+    def test_indexer_tiles_active_tile_policy_and_restore(self):
         fake_torch = _fake_torch_module()
         fake_torch_nn = types.ModuleType("torch.nn")
         fake_torch_nn.functional = types.SimpleNamespace(linear=lambda x, w: x)
@@ -890,10 +883,6 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
         slime_models.glm5_next = glm5_next_pkg
         slime_plugins.models = slime_models
 
-        dsa_cache_mod = types.ModuleType("glm_kl0.cache.dsa_cache")
-        orig_project = lambda *a, **kw: "orig_project"
-        dsa_cache_mod.project = orig_project
-
         mods = {
             "torch": fake_torch,
             "torch.nn": fake_torch_nn,
@@ -901,62 +890,27 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
             "slime_plugins.models": slime_models,
             "slime_plugins.models.glm5_next": glm5_next_pkg,
             "slime_plugins.models.glm5_next.attention": attn_mod,
-            "glm_kl0.cache.dsa_cache": dsa_cache_mod,
         }
 
-        alias_names = (
-            "glm_kl0.cache.compact_dsa",
-            "glm_kl0.cache.batched_cache",
-            "glm_kl0.cache.batched_cache_v2",
-            "glm_kl0.cache.graph_decode",
-        )
-        saved_aliases = {name: sys.modules.pop(name, None) for name in alias_names}
         saved_idx = sys.modules.pop("glm_kl0.determinism.indexer_tiles", None)
         try:
             with patch.dict(sys.modules, mods):
                 idx_mod = importlib.import_module("glm_kl0.determinism.indexer_tiles")
+                self.assertIsNone(idx_mod.get_active_tile())
                 undo = idx_mod.install(tile=128)
-                self.assertIsNot(dsa_cache_mod.project, orig_project)
-                patched_project = dsa_cache_mod.project
-
-                # Simulate cache modules being first imported AFTER indexer_tiles.install()
-                # (they bind `from glm_kl0.cache.dsa_cache import project [as dsa_project]`).
-                late_mods = {}
-                for name, attr in (
-                    ("glm_kl0.cache.compact_dsa", "project"),
-                    ("glm_kl0.cache.batched_cache", "dsa_project"),
-                    ("glm_kl0.cache.batched_cache_v2", "dsa_project"),
-                    ("glm_kl0.cache.graph_decode", "dsa_project"),
-                ):
-                    m = types.ModuleType(name)
-                    setattr(m, attr, dsa_cache_mod.project)
-                    sys.modules[name] = m
-                    late_mods[name] = (m, attr)
+                self.assertEqual(idx_mod.get_active_tile(), 128)
+                self.assertIsNot(_FakePooledIndexer.forward, orig_indexer_fwd)
 
                 undo()
+                self.assertIsNone(idx_mod.get_active_tile())
                 self.assertIs(_FakePooledIndexer.forward, orig_indexer_fwd)
-                self.assertIs(dsa_cache_mod.project, orig_project)
-                for name, (m, attr) in late_mods.items():
-                    self.assertIs(
-                        getattr(m, attr),
-                        orig_project,
-                        f"{name}.{attr} still points to patched project after uninstall",
-                    )
-                    self.assertIsNot(getattr(m, attr), patched_project)
         finally:
-            for name, prev in saved_aliases.items():
-                if prev is not None:
-                    sys.modules[name] = prev
-                else:
-                    sys.modules.pop(name, None)
             if saved_idx is not None:
                 sys.modules["glm_kl0.determinism.indexer_tiles"] = saved_idx
             else:
                 sys.modules.pop("glm_kl0.determinism.indexer_tiles", None)
 
     def test_subinstaller_failures_leave_zero_residual_mutations(self):
-        import importlib
-
         fake_torch = _fake_torch_module()
         fake_torch_nn = types.ModuleType("torch.nn")
         fake_torch_nn.Linear = type("_FakeLinear", (), {})
@@ -1022,15 +976,21 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
             moe_mask_dummy=False,
         )
 
-        saved_so = sys.modules.pop("glm_kl0.determinism.sparse_output", None)
-        saved_rlp = sys.modules.pop("glm_kl0.determinism.resp_logprob", None)
+        saved_so = sys.modules.pop("glm_kl0.training.sparse_output", None)
+        saved_rlp = sys.modules.pop("glm_kl0.training.resp_logprob", None)
+        saved_tiled = sys.modules.pop("glm_kl0.determinism.tiled", None)
         try:
             with patch.dict(sys.modules, mods):
-                so_mod = importlib.import_module("glm_kl0.determinism.sparse_output")
-                rlp_mod = importlib.import_module("glm_kl0.determinism.resp_logprob")
+                tiled_mod = importlib.import_module("glm_kl0.determinism.tiled")
+                so_mod = importlib.import_module("glm_kl0.training.sparse_output")
+                rlp_mod = importlib.import_module("glm_kl0.training.resp_logprob")
                 import glm_kl0.determinism as det_pkg
+                import glm_kl0.kernels as kernels_pkg
+                import glm_kl0.training as train_pkg
 
-                with patch.object(det_pkg, "sparse_output", so_mod, create=True):
+                with patch.object(det_pkg, "tiled", tiled_mod, create=True), patch.object(
+                    train_pkg, "sparse_output", so_mod, create=True
+                ):
                     # 1. Model missing output_layer -> fails inside sparse_output.install()
                     with patch.object(KL0Config, "validate", return_value=cfg):
                         with self.assertRaisesRegex(AssertionError, "No output_layer module found"):
@@ -1040,28 +1000,29 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
 
                 # 2. resp_logprob.install(use_triton=True) failing to import det_logprob
                 # must NOT leave ppo_utils._maybe_all_reduce mutated.
-                had_det_attr = hasattr(det_pkg, "det_logprob")
-                orig_det_attr = getattr(det_pkg, "det_logprob", None)
+                had_det_attr = hasattr(kernels_pkg, "det_logprob")
+                orig_det_attr = getattr(kernels_pkg, "det_logprob", None)
                 if had_det_attr:
-                    delattr(det_pkg, "det_logprob")
+                    delattr(kernels_pkg, "det_logprob")
                 try:
-                    with patch.dict(sys.modules, {"glm_kl0.determinism.det_logprob": None}):
+                    with patch.dict(sys.modules, {"glm_kl0.kernels.det_logprob": None}):
                         with self.assertRaises(ImportError):
                             rlp_mod.install(use_triton=True)
                 finally:
                     if had_det_attr:
-                        setattr(det_pkg, "det_logprob", orig_det_attr)
+                        setattr(kernels_pkg, "det_logprob", orig_det_attr)
                 self.assertIs(slime_ppo._maybe_all_reduce, orig_all_reduce)
                 self.assertIs(slime_loss.get_log_probs_and_entropy, orig_get_lp)
         finally:
-            if saved_so is not None:
-                sys.modules["glm_kl0.determinism.sparse_output"] = saved_so
-            else:
-                sys.modules.pop("glm_kl0.determinism.sparse_output", None)
-            if saved_rlp is not None:
-                sys.modules["glm_kl0.determinism.resp_logprob"] = saved_rlp
-            else:
-                sys.modules.pop("glm_kl0.determinism.resp_logprob", None)
+            for name, prev in (
+                ("glm_kl0.training.sparse_output", saved_so),
+                ("glm_kl0.training.resp_logprob", saved_rlp),
+                ("glm_kl0.determinism.tiled", saved_tiled),
+            ):
+                if prev is not None:
+                    sys.modules[name] = prev
+                else:
+                    sys.modules.pop(name, None)
 
 
 if __name__ == "__main__":
