@@ -99,6 +99,7 @@ def run_train_step(
     ctx.model.train()
     ctx.dsa_bwd_calls.clear()
 
+    t0 = time.perf_counter()
     if b_local == 1:
         batch = make_single_batch(
             seq_list[0],
@@ -119,7 +120,6 @@ def run_train_step(
         micro_batches = [[j] for j in range(b_local)]
 
     iterator = ctx.data_iterator_cls(batch, micro_batches)
-    t0 = time.perf_counter()
     loss, norm = ctx.sm.train_one_step(
         ctx.args,
         step_idx,

@@ -68,6 +68,26 @@ LEGACY_SHIM_FILES: set[str] = {
     "runtime/__init__.py",
 }
 
+CLI_MODULES: set[str] = {
+    "glm_kl0.training.trainer",
+    "glm_kl0.bench.e2e",
+}
+
+LAYER_RANK: dict[str, int] = {
+    "config": 0,
+    "patch_registry": 0,
+    "audit": 1,
+    "integrations": 2,
+    "kernels": 3,
+    "determinism": 4,
+    "rollout": 5,
+    "training": 6,
+    "installer": 7,
+    "__init__": 8,
+    "bench": 8,
+    "cli": 9,
+}
+
 ALLOWED_LAYER_DEPS: dict[str, set[str]] = {
     "config": {"config"},
     "patch_registry": {"patch_registry"},
@@ -88,6 +108,7 @@ ALLOWED_LAYER_DEPS: dict[str, set[str]] = {
         "training",
         "installer",
     },
+    "__init__": {"config", "installer", "patch_registry"},
     "bench": {
         "config",
         "patch_registry",
@@ -100,42 +121,125 @@ ALLOWED_LAYER_DEPS: dict[str, set[str]] = {
         "installer",
         "bench",
     },
-    "__init__": {"config", "installer", "patch_registry"},
+    "cli": {
+        "config",
+        "patch_registry",
+        "audit",
+        "integrations",
+        "kernels",
+        "determinism",
+        "rollout",
+        "training",
+        "installer",
+        "bench",
+        "cli",
+    },
 }
 
 LEGACY_PACKAGES = {"ops", "cache", "runtime"}
 
 
-def _module_layer(rel_path: str) -> str:
+def _rel_path_to_module_name(rel_path: str) -> str:
     parts = rel_path.split("/")
-    if len(parts) == 1:
-        return parts[0].removesuffix(".py")
-    return parts[0]
+    if parts[-1] == "__init__.py":
+        parts = parts[:-1]
+    else:
+        parts[-1] = parts[-1].removesuffix(".py")
+    return ".".join(["glm_kl0", *parts]) if parts else "glm_kl0"
 
 
-def _extract_glm_kl0_imports(path: Path) -> list[tuple[str, str]]:
-    """Return list of (target_layer, full_module_path) imported from glm_kl0.*."""
-    tree = ast.parse(path.read_text(), filename=str(path))
+def _module_name_to_layer(full_mod: str) -> str:
+    if full_mod in CLI_MODULES:
+        return "cli"
+    if full_mod == "glm_kl0":
+        return "__init__"
+    if full_mod.startswith("glm_kl0."):
+        return full_mod.split(".")[1]
+    return full_mod
+
+
+def _module_layer(rel_path: str) -> str:
+    return _module_name_to_layer(_rel_path_to_module_name(rel_path))
+
+
+def _resolve_relative_base(rel_path: str, level: int, module: str | None) -> str:
+    """Resolve a Python relative import (``level >= 1``) inside ``src/glm_kl0`` to a full module name."""
+    parts = rel_path.split("/")
+    is_pkg_init = parts[-1] == "__init__.py"
+    pkg_parts = ["glm_kl0", *parts[:-1]]
+    # For ``from . import x`` (level=1), stay in pkg_parts; for level=2, go up 1 package, etc.
+    up = level - 1
+    if up > len(pkg_parts) - 1:
+        raise ValueError(f"Relative import escapes glm_kl0 package in {rel_path}: level={level}")
+    base_parts = pkg_parts[: len(pkg_parts) - up]
+    if module:
+        base_parts = [*base_parts, *module.split(".")]
+    elif not is_pkg_init and level == 0:
+        raise ValueError("level=0 is not a relative import")
+    return ".".join(base_parts)
+
+
+def _extract_glm_kl0_imports_from_source(source: str, rel_path: str) -> list[tuple[str, str]]:
+    """Return list of (target_layer, full_module_path) imported from glm_kl0.*, including relative imports."""
+    tree = ast.parse(source, filename=rel_path)
     found: list[tuple[str, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "glm_kl0":
-                    found.append(("__init__", "glm_kl0"))
-                elif alias.name.startswith("glm_kl0."):
-                    sub = alias.name.split(".")[1]
-                    found.append((sub, alias.name))
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            if node.module == "glm_kl0":
-                for alias in node.names:
-                    found.append((alias.name, f"glm_kl0.{alias.name}"))
-            elif node.module.startswith("glm_kl0."):
-                sub = node.module.split(".")[1]
-                found.append((sub, node.module))
+                if alias.name == "glm_kl0" or alias.name.startswith("glm_kl0."):
+                    found.append((_module_name_to_layer(alias.name), alias.name))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level and node.level > 0:
+                base = _resolve_relative_base(rel_path, node.level, node.module)
+                if node.module:
+                    # Could import a submodule (e.g. ``from ..training import trainer``) or a symbol.
+                    for alias in node.names:
+                        candidate = f"{base}.{alias.name}"
+                        if candidate in CLI_MODULES:
+                            found.append((_module_name_to_layer(candidate), candidate))
+                        else:
+                            found.append((_module_name_to_layer(base), base))
+                else:
+                    for alias in node.names:
+                        full = f"{base}.{alias.name}" if alias.name != "*" else base
+                        found.append((_module_name_to_layer(full), full))
+            elif node.module:
+                if node.module == "glm_kl0":
+                    for alias in node.names:
+                        full = f"glm_kl0.{alias.name}"
+                        found.append((_module_name_to_layer(full), full))
+                elif node.module.startswith("glm_kl0."):
+                    for alias in node.names:
+                        candidate = f"{node.module}.{alias.name}"
+                        if candidate in CLI_MODULES:
+                            found.append((_module_name_to_layer(candidate), candidate))
+                        else:
+                            found.append((_module_name_to_layer(node.module), node.module))
     return found
 
 
+def _extract_glm_kl0_imports(path: Path) -> list[tuple[str, str]]:
+    rel = path.relative_to(SRC_ROOT).as_posix()
+    return _extract_glm_kl0_imports_from_source(path.read_text(), rel)
+
+
 class TestArchitectureBoundaries(unittest.TestCase):
+    def test_layer_graph_is_strictly_acyclic(self):
+        # Verify ALLOWED_LAYER_DEPS obeys LAYER_RANK with zero upward or cyclic edges.
+        for src_layer, targets in ALLOWED_LAYER_DEPS.items():
+            self.assertIn(src_layer, LAYER_RANK)
+            for dst_layer in targets:
+                self.assertIn(dst_layer, LAYER_RANK)
+                self.assertLessEqual(
+                    LAYER_RANK[dst_layer],
+                    LAYER_RANK[src_layer],
+                    f"Upward layer rule {src_layer}({LAYER_RANK[src_layer]}) -> {dst_layer}({LAYER_RANK[dst_layer]})",
+                )
+        # No non-CLI layer may import the top-level CLI orchestration layer.
+        for src_layer, targets in ALLOWED_LAYER_DEPS.items():
+            if src_layer != "cli":
+                self.assertNotIn("cli", targets)
+
     def test_acyclic_layer_dependency_direction(self):
         violations = []
         for path in sorted(SRC_ROOT.rglob("*.py")):
@@ -144,16 +248,33 @@ class TestArchitectureBoundaries(unittest.TestCase):
                 continue
             layer = _module_layer(rel)
             self.assertIn(layer, ALLOWED_LAYER_DEPS, f"Unregistered layer {layer!r} for {rel}")
-            allowed = set(ALLOWED_LAYER_DEPS[layer])
-            # Entrypoint training/trainer.py may dispatch to bench.timing when BENCH=1.
-            if rel == "training/trainer.py":
-                allowed.update({"installer", "bench"})
+            allowed = ALLOWED_LAYER_DEPS[layer]
             for target_layer, full_mod in _extract_glm_kl0_imports(path):
                 if target_layer in LEGACY_PACKAGES:
                     violations.append(f"{rel} imports legacy package {full_mod}")
                 elif target_layer not in allowed:
                     violations.append(f"{rel} (layer={layer}) illegally imports {full_mod} (layer={target_layer})")
         self.assertEqual(violations, [], "Layer dependency violations:\n" + "\n".join(violations))
+
+    def test_relative_import_extraction_and_cli_boundary(self):
+        sample = (
+            "from . import trainer\n"
+            "from .step import run_train_step\n"
+            "from ..installer import install_kl0\n"
+            "from ..bench.timing import run_profile\n"
+            "from ..bench import e2e\n"
+        )
+        extracted = _extract_glm_kl0_imports_from_source(sample, "training/prompts.py")
+        self.assertEqual(
+            extracted,
+            [
+                ("cli", "glm_kl0.training.trainer"),
+                ("training", "glm_kl0.training.step"),
+                ("installer", "glm_kl0.installer"),
+                ("bench", "glm_kl0.bench.timing"),
+                ("cli", "glm_kl0.bench.e2e"),
+            ],
+        )
 
     def test_top_level_init_is_thin_facade(self):
         init_src = (SRC_ROOT / "__init__.py").read_text()
@@ -513,6 +634,324 @@ class TestSharedExecutionPaths(unittest.TestCase):
                 loss_mask="masks",
             ),
         )
+
+    def test_training_audit_observer_install_failure_rollback_and_reinstall(self):
+        def _orig_lp(logits, **kw):
+            return None, {"log_probs": []}
+
+        loss_mod = types.SimpleNamespace(get_log_probs_and_entropy=_orig_lp)
+        model = types.SimpleNamespace(named_parameters=lambda: [])
+        snap = lambda pairs: dict(pairs)
+
+        # Case 1: capture_grads=True with missing dependencies must not mutate loss_mod.
+        obs1 = TrainingAuditObserver(loss_mod, capture_grads=True)
+        with self.assertRaises(ValueError):
+            obs1.install()
+        self.assertIs(loss_mod.get_log_probs_and_entropy, _orig_lp)
+        obs1.uninstall()
+        self.assertIs(loss_mod.get_log_probs_and_entropy, _orig_lp)
+
+        # Case 2: optimizer missing .step must fail before mutating loss_mod, then reinstall cleanly once fixed.
+        opt_no_step = types.SimpleNamespace()
+        obs2 = TrainingAuditObserver(
+            loss_mod, optimizer=opt_no_step, model=model, snapshot_fn=snap, capture_grads=True
+        )
+        with self.assertRaises(AttributeError):
+            obs2.install()
+        self.assertIs(loss_mod.get_log_probs_and_entropy, _orig_lp)
+        obs2.uninstall()
+        self.assertIs(loss_mod.get_log_probs_and_entropy, _orig_lp)
+
+        orig_step_calls = []
+
+        def _orig_step(*a, **kw):
+            orig_step_calls.append("ok")
+
+        opt_no_step.step = _orig_step
+        obs2.install()
+        self.assertIsNot(loss_mod.get_log_probs_and_entropy, _orig_lp)
+        self.assertIsNot(opt_no_step.step, _orig_step)
+        opt_no_step.step()
+        self.assertEqual(orig_step_calls, ["ok"])
+        obs2.uninstall()
+        self.assertIs(loss_mod.get_log_probs_and_entropy, _orig_lp)
+        self.assertIs(opt_no_step.step, _orig_step)
+
+        # Case 3: assignment failure on optimizer.step must roll back already-patched loss_mod.
+        class _ReadOnlyStepOptimizer:
+            def step(self, *a, **kw):
+                return None
+
+            def __setattr__(self, name, value):
+                if name == "step":
+                    raise RuntimeError("optimizer.step is read-only")
+                super().__setattr__(name, value)
+
+        ro_opt = _ReadOnlyStepOptimizer()
+        obs3 = TrainingAuditObserver(loss_mod, optimizer=ro_opt, model=model, snapshot_fn=snap, capture_grads=True)
+        with self.assertRaisesRegex(RuntimeError, "read-only"):
+            obs3.install()
+        self.assertIs(loss_mod.get_log_probs_and_entropy, _orig_lp)
+        obs3.uninstall()
+        self.assertIs(loss_mod.get_log_probs_and_entropy, _orig_lp)
+
+        # Reinstall with a valid optimizer and uninstall cleanly.
+        writable_opt = types.SimpleNamespace(step=_orig_step)
+        obs3.optimizer = writable_opt
+        obs3.install()
+        self.assertIsNot(loss_mod.get_log_probs_and_entropy, _orig_lp)
+        self.assertIsNot(writable_opt.step, _orig_step)
+        obs3.uninstall()
+        self.assertIs(loss_mod.get_log_probs_and_entropy, _orig_lp)
+        self.assertIs(writable_opt.step, _orig_step)
+
+    def test_training_step_timer_starts_before_batch_and_iterator_creation(self):
+        from glm_kl0.training.step import run_train_step
+
+        events: list[str] = []
+        tick = [0.0]
+
+        def _fake_perf_counter():
+            events.append("perf_counter")
+            val = tick[0]
+            tick[0] += 0.010
+            return val
+
+        def _fake_ones(n, device=None, dtype=None):
+            events.append("batch_alloc")
+            return ("ones", n)
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.int = "int32"
+        fake_torch.ones = _fake_ones
+        fake_torch.full = lambda shape, val, device=None: ("full", shape, val)
+        fake_torch.cuda = types.SimpleNamespace(
+            synchronize=lambda: events.append("cuda_sync"),
+            max_memory_allocated=lambda: 2**30,
+        )
+
+        class _FakeModel:
+            def train(self):
+                events.append("model_train")
+
+        def _fake_data_iter(batch, mbs):
+            events.append("data_iterator")
+            return (batch, mbs)
+
+        def _fake_train_one_step(*a, **kw):
+            events.append("train_one_step")
+            ctx.dsa_bwd_calls.append(128)
+            return {"pg_loss": 0.1}, 1.0
+
+        ctx = RuntimeContext(
+            rank=0,
+            local_rank=0,
+            world_size=1,
+            run_dir=Path("/tmp/glm_kl0_step_timer"),
+            args="args",
+            models=["m"],
+            model=_FakeModel(),
+            optimizer="opt",
+            scheduler="sched",
+            model_config=None,
+            sm=types.SimpleNamespace(train_one_step=_fake_train_one_step),
+            data_iterator_cls=_fake_data_iter,
+            get_tokenizer=None,
+            dsa_bwd_calls=[],
+            dsa_bwd_kernel=None,
+            _hash_stage=None,
+        )
+
+        with patch.dict(sys.modules, {"torch": fake_torch}), patch(
+            "glm_kl0.training.step.time.perf_counter", side_effect=_fake_perf_counter
+        ):
+            res = run_train_step(ctx, 0, [[1, 2, 3], [4, 5, 6]], 2, b_global=2)
+
+        self.assertAlmostEqual(res.train_ms, 10.0)
+        # Timer start must happen before batch allocation and iterator creation, and end after cuda_sync.
+        t0_idx = events.index("perf_counter")
+        t1_idx = len(events) - 1 - events[::-1].index("perf_counter")
+        self.assertLess(t0_idx, events.index("batch_alloc"))
+        self.assertLess(events.index("batch_alloc"), events.index("data_iterator"))
+        self.assertLess(events.index("data_iterator"), events.index("train_one_step"))
+        self.assertLess(events.index("train_one_step"), events.index("cuda_sync"))
+        self.assertLess(events.index("cuda_sync"), t1_idx)
+
+    def test_shared_single_token_decode_path_for_sample_and_sequential(self):
+        from glm_kl0.rollout.backends import rollout_sequential, sample_single_sequence
+
+        class _FakeTensor:
+            def __init__(self, data):
+                self.data = list(data) if isinstance(data, (list, tuple)) else [data]
+                self.device = "cuda"
+
+            def __len__(self):
+                return len(self.data)
+
+            def __getitem__(self, item):
+                if isinstance(item, tuple) and len(item) == 2:
+                    # logits[0, pos] -> row tensor
+                    return _FakeTensor([1.0, 2.0, float(item[1])])
+                if item is None:
+                    return self
+                if isinstance(item, slice):
+                    return _FakeTensor(self.data[item])
+                return self.data[item]
+
+            def float(self):
+                return self
+
+            def clone(self):
+                return _FakeTensor(self.data)
+
+            def isfinite(self):
+                return types.SimpleNamespace(all=lambda: True)
+
+            def std(self):
+                return 1.0
+
+            def softmax(self, dim):
+                return self
+
+            def reshape(self, *shape):
+                return self
+
+            def item(self):
+                return float(self.data[0])
+
+        class _NoGrad:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *exc):
+                return None
+
+        class _FakeGen:
+            def __init__(self, device=None):
+                self.seed = None
+
+            def manual_seed(self, seed):
+                self.seed = seed
+                return self
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.long = "int64"
+        fake_torch.int = "int32"
+        fake_torch.no_grad = lambda: _NoGrad()
+        fake_torch.tensor = lambda vals, dtype=None, device=None: _FakeTensor(vals)
+        fake_torch.Generator = _FakeGen
+        fake_torch.ones = lambda n, device=None, dtype=None: _FakeTensor([1] * n)
+        fake_torch.cat = lambda parts: _FakeTensor([x for p in parts for x in p.data])
+        fake_torch.stack = lambda parts: _FakeTensor([p.data for p in parts])
+        draw_counter = [100]
+
+        def _fake_multinomial(probs, num_samples, generator=None):
+            val = draw_counter[0]
+            draw_counter[0] += 1
+            return _FakeTensor([val])
+
+        fake_torch.multinomial = _fake_multinomial
+        fake_torch.cuda = types.SimpleNamespace(synchronize=lambda: None)
+
+        step_records = []
+
+        class _FakeModel:
+            def eval(self):
+                pass
+
+            def __call__(self, **kw):
+                tokens = kw["input_ids"]
+                step_records.append(("fwd", list(tokens.data)))
+                return _FakeTensor([0.0])
+
+        def _fake_get_batch(iterator, keys, pad_mult, allgather_cp):
+            raw, _ = iterator
+            return {
+                "tokens": raw["tokens"][0],
+                "packed_seq_params": "psp",
+                "full_loss_masks": "mask",
+            }
+
+        def _fake_calc_lp(row, tok, tp_group, chunk_size=1):
+            step_records.append(("lp", tok.data[0], chunk_size))
+            return _FakeTensor([-0.5 - tok.data[0] * 0.01]), None
+
+        ctx = RuntimeContext(
+            rank=0,
+            local_rank=0,
+            world_size=1,
+            run_dir=Path("/tmp/glm_kl0_shared_seq"),
+            args=types.SimpleNamespace(
+                data_pad_size_multiplier=128, allgather_cp=False, log_probs_chunk_size=1
+            ),
+            models=[],
+            model=_FakeModel(),
+            optimizer=None,
+            scheduler=None,
+            model_config=None,
+            sm=types.SimpleNamespace(get_batch=_fake_get_batch),
+            data_iterator_cls=lambda raw, idx: (raw, idx),
+            get_tokenizer=None,
+            dsa_bwd_calls=[],
+            dsa_bwd_kernel=None,
+            _hash_stage=None,
+        )
+        cfg = KL0Config.preset("compat")
+
+        class _DummyCtx:
+            def __init__(self, *a, **kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return None
+
+        fake_compact_mod = types.ModuleType("glm_kl0.rollout.cache.compact_dsa")
+        fake_compact_mod.CompactDSA = _DummyCtx
+        fake_kda_mod = types.ModuleType("glm_kl0.rollout.cache.kda_cache")
+        fake_kda_mod.KdaRollout = _DummyCtx
+
+        with patch.dict(
+            sys.modules,
+            {
+                "torch": fake_torch,
+                "glm_kl0.rollout.cache.compact_dsa": fake_compact_mod,
+                "glm_kl0.rollout.cache.kda_cache": fake_kda_mod,
+            },
+        ), patch("glm_kl0.rollout.backends.get_tp_group", return_value="tp0"):
+            # 1) sample_single_sequence with forced tokens & audit rows
+            forced = _FakeTensor([77, 88])
+            toks, lps, rows = sample_single_sequence(
+                ctx, cfg, [10, 20], seed=42, count=2, sample_calc_lp=_fake_calc_lp, forced=forced
+            )
+            self.assertEqual(toks.data, [10, 20, 77, 88])
+            self.assertEqual(len(lps.data), 2)
+            self.assertEqual(len(rows.data), 2)
+
+            # 2) sample_single_sequence with CUDA-event marks omits rows and records N+1 marks
+            recorded_marks = []
+            marks = [types.SimpleNamespace(record=lambda i=i: recorded_marks.append(i)) for i in range(3)]
+            toks_m, lps_m, rows_m = sample_single_sequence(
+                ctx, cfg, [10, 20], seed=42, count=2, sample_calc_lp=_fake_calc_lp, marks=marks
+            )
+            self.assertIsNone(rows_m)
+            self.assertEqual(recorded_marks, [0, 1, 2])
+            self.assertEqual(toks_m.data, [10, 20, 100, 101])
+
+            # 3) rollout_sequential reuses the exact same decode_single_token_step
+            seqs, seq_lps, pre_ms, dec_ms = rollout_sequential(
+                ctx, cfg, [[10, 20]], resp_len=2, seed_base=42, sample_calc_lp=_fake_calc_lp
+            )
+            self.assertEqual(seqs[0].data, [10, 20, 102, 103])
+            self.assertEqual(len(seq_lps[0].data), 2)
+            self.assertGreaterEqual(pre_ms, 0.0)
+            self.assertGreaterEqual(dec_ms, 0.0)
+
+        # Verify compact decode happened on step 1 for all three runs (full prompt on step 0, single token on step 1).
+        fwds = [rec[1] for rec in step_records if rec[0] == "fwd"]
+        self.assertEqual(fwds, [[10, 20], [77], [10, 20], [100], [10, 20], [102]])
 
 
 if __name__ == "__main__":

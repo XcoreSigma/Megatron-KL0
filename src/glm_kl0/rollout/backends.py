@@ -45,6 +45,44 @@ def _make_eval_batch(tokens: Any, count: int) -> dict[str, Any]:
     )
 
 
+def decode_single_token_step(
+    ctx: RuntimeContext,
+    tokens: Any,
+    compact: bool,
+    gen: Any,
+    calc_lp: Callable[..., Any],
+    tp_group: Any,
+    batch_fn: Callable[[Any, int], dict[str, Any]],
+    *,
+    forced_token: Any = None,
+    check_row: bool = False,
+    clone_for_lp: bool = False,
+):
+    """Run one single-sequence forward pass, token draw, and exact logprob calculation."""
+    import torch
+
+    a = ctx.args
+    raw = batch_fn(tokens[-1:], 0) if compact else batch_fn(tokens, 1)
+    data = prepare_packed_batch(ctx.sm, ctx.data_iterator_cls, a, raw)
+    logits = forward_packed_batch(ctx.model, data)
+    row = logits[0, 0 if compact else len(tokens) - 1].float().clone()
+    if check_row:
+        assert row.isfinite().all() and row.std() > 0
+    new = (
+        forced_token
+        if forced_token is not None
+        else torch.multinomial(row.softmax(0), 1, generator=gen)
+    )
+    row_in = row[None].clone() if clone_for_lp else row[None]
+    lp, _ = calc_lp(
+        row_in,
+        new,
+        tp_group,
+        chunk_size=a.log_probs_chunk_size,
+    )
+    return new, lp, row
+
+
 def sample_single_sequence(
     ctx: RuntimeContext,
     cfg: KL0Config,
@@ -64,7 +102,6 @@ def sample_single_sequence(
     batch_fn = make_batch_fn if make_batch_fn is not None else _make_eval_batch
     tp_group = get_tp_group()
     m = ctx.model
-    a = ctx.args
 
     with torch.no_grad():
         m.eval()
@@ -76,22 +113,18 @@ def sample_single_sequence(
             marks[0].record()
         for step_idx in range(count):
             compact = cfg.compact_decode and len(tokens) > len(prompt)
-            raw = batch_fn(tokens[-1:], 0) if compact else batch_fn(tokens, 1)
-            data = prepare_packed_batch(ctx.sm, ctx.data_iterator_cls, a, raw)
-            logits = forward_packed_batch(m, data)
-            row = logits[0, 0 if compact else len(tokens) - 1].float().clone()
-            if not marks:
-                assert row.isfinite().all() and row.std() > 0
-            new = (
-                forced[step_idx : step_idx + 1]
-                if forced is not None
-                else torch.multinomial(row.softmax(0), 1, generator=gen)
-            )
-            value, _ = calc_lp(
-                row[None].clone(),
-                new,
+            forced_token = forced[step_idx : step_idx + 1] if forced is not None else None
+            new, value, row = decode_single_token_step(
+                ctx,
+                tokens,
+                compact,
+                gen,
+                calc_lp,
                 tp_group,
-                chunk_size=a.log_probs_chunk_size,
+                batch_fn,
+                forced_token=forced_token,
+                check_row=not marks,
+                clone_for_lp=True,
             )
             logp.append(value.reshape(()) if marks else value.item())
             if not marks:
@@ -123,7 +156,6 @@ def rollout_sequential(
     calc_lp = sample_calc_lp if sample_calc_lp is not None else get_sample_logprob_fn(cfg)
     batch_fn = make_batch_fn if make_batch_fn is not None else _make_eval_batch
     m = ctx.model
-    a = ctx.args
     tp_group = get_tp_group()
 
     with torch.no_grad():
@@ -140,12 +172,17 @@ def rollout_sequential(
                 for step_idx in range(resp_len):
                     compact = step_idx > 0
                     t0 = time.perf_counter()
-                    raw = batch_fn(tokens[-1:], 0) if compact else batch_fn(tokens, 1)
-                    data = prepare_packed_batch(ctx.sm, ctx.data_iterator_cls, a, raw)
-                    logits = forward_packed_batch(m, data)
-                    row = logits[0, 0 if compact else len(tokens) - 1].float().clone()
-                    nxt = torch.multinomial(row.softmax(0), 1, generator=gen)
-                    lp, _ = calc_lp(row[None], nxt, tp_group, chunk_size=a.log_probs_chunk_size)
+                    nxt, lp, _ = decode_single_token_step(
+                        ctx,
+                        tokens,
+                        compact,
+                        gen,
+                        calc_lp,
+                        tp_group,
+                        batch_fn,
+                        check_row=False,
+                        clone_for_lp=False,
+                    )
                     torch.cuda.synchronize()
                     dt = (time.perf_counter() - t0) * 1000.0
                     if compact:
@@ -346,6 +383,7 @@ def run_rollout(
 
 __all__ = [
     "RolloutResult",
+    "decode_single_token_step",
     "get_sample_logprob_fn",
     "rollout_batched",
     "rollout_sequential",

@@ -63,7 +63,7 @@ glm-kl0/
 │   │       ├── batched_cache_v2.py# P2-a: Zero-alloc KDA + single-launch Triton/TileLang DSA
 │   │       ├── dsa_pools.py       # Incremental DSA index pool selection
 │   │       └── kda_cache.py       # KDA 64-token block-boundary state & short-conv cache
-│   ├── training/                  # Training optimizations, shared step loop & trainer CLI
+│   ├── training/                  # Training optimizations, shared step loop & trainer CLI (L6 + L9 CLI)
 │   │   ├── resp_logprob.py        # P0: Response-only LP_CHUNK=1 logprob + TP=1 all_reduce skip
 │   │   ├── sparse_output.py       # P1: Sparse active-tile output_layer (skips 77%-91% tiles)
 │   │   ├── step.py                # Shared batch builder & Megatron train-step helper
@@ -71,8 +71,8 @@ glm-kl0/
 │   │   ├── online_grpo.py         # Online GRPO proxy reward & group selection
 │   │   ├── checkpoint.py          # Native torch_dist checkpoint save/resume
 │   │   ├── runtime.py             # Training runtime bootstrap
-│   │   └── trainer.py             # Canonical trainer CLI (python -m glm_kl0.training.trainer)
-│   ├── bench/                     # Public P2 E2E runner (e2e.py), CUDA event profiling & analysis
+│   │   └── trainer.py             # Top-level CLI orchestrator (python -m glm_kl0.training.trainer)
+│   ├── bench/                     # Profiling/analysis utilities (L8) & E2E CLI orchestrator (e2e.py, L9)
 │   └── ops/, cache/, runtime/     # Single-identity backward-compatible legacy shims
 ├── scripts/                       # Launch scripts: run_e2e.sh, run_kl0.sh, run_profile.sh
 ├── tests/                         # Pure-Python CPU regression, AST DAG & GPU verification tests

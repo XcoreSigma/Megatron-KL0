@@ -20,34 +20,36 @@
 
 ## Layered Package Architecture (Acyclic DAG)
 
-`src/glm_kl0/` is organized into an acyclic layered dependency graph enforced by AST tests in `tests/test_architecture.py`:
+`src/glm_kl0/` is organized into an acyclic layered dependency graph enforced by AST tests (covering both absolute and relative imports, with zero layer exemptions) in `tests/test_architecture.py`:
 
 ```text
-Layer 0 (Core):         config.py, patch_registry.py
-Layer 1 (Audit):        audit/{hashing, kl0}.py
-Layer 2 (Integrations): integrations/{glm5, slime, megatron}.py
-Layer 3 (Kernels):      kernels/{persistent_bwd, persistent_dsa, private_bwd,
-                                 blocked_dsa, causal_kda, fast_dsa, sparse_order,
-                                 fast_mhc, det_logprob}.py
-Layer 4 (Determinism):  determinism/{tiled, mhc_tiles, router_tiles, indexer_tiles,
-                                     fixed_moe, fast_moe_pad, dynamic_rows, triton_pin}.py
-Layer 5 (Rollout):      rollout/{backends, graph_decode, sampling, flex_rollout}.py
-                        rollout/cache/{dsa_cache, dsa_pools, compact_dsa, kda_cache,
-                                       batched_cache, batched_cache_v2}.py
-Layer 6 (Training):     training/{sparse_output, resp_logprob, step, prompts,
-                                  online_grpo, checkpoint, runtime, trainer}.py
-Layer 7 (Installer):    installer.py + thin __init__.py facade
-Layer 8 (Bench):        bench/{e2e, timing, analyze_kl0, timeline}.py
+Layer 0 (Core):              config.py, patch_registry.py
+Layer 1 (Audit):             audit/{hashing, kl0}.py
+Layer 2 (Integrations):      integrations/{glm5, slime, megatron}.py
+Layer 3 (Kernels):           kernels/{persistent_bwd, persistent_dsa, private_bwd,
+                                      blocked_dsa, causal_kda, fast_dsa, sparse_order,
+                                      fast_mhc, det_logprob}.py
+Layer 4 (Determinism):       determinism/{tiled, mhc_tiles, router_tiles, indexer_tiles,
+                                          fixed_moe, fast_moe_pad, dynamic_rows, triton_pin}.py
+Layer 5 (Rollout):           rollout/{backends, graph_decode, sampling, flex_rollout}.py
+                             rollout/cache/{dsa_cache, dsa_pools, compact_dsa, kda_cache,
+                                            batched_cache, batched_cache_v2}.py
+Layer 6 (Training Lib):      training/{sparse_output, resp_logprob, step, prompts,
+                                       online_grpo, checkpoint, runtime}.py
+Layer 7 (Installer):         installer.py
+Layer 8 (Facade & Bench):    __init__.py, bench/{timing, analyze_kl0, timeline}.py
+Layer 9 (CLI Orchestration): training/trainer.py, bench/e2e.py
 ```
 
 Key structural invariants:
+- **Strict CLI orchestration boundary**: Top-level CLI entrypoints (`training/trainer.py`, `bench/e2e.py`) form Layer 9 and may orchestrate `installer` and `bench` utilities; no module in Layers 0–8 may import Layer 9.
 - **Zero upward monkey-patching**:
   - `kernels/{fast_dsa, sparse_order}.py` patch only upstream `attention.pooled_indexer_topk`; `rollout/cache/dsa_cache.py` delegates dynamically via `integrations/glm5.get_pooled_indexer_topk()`.
   - `determinism/indexer_tiles.py` exposes pure tiling state (`get_active_tile()`, `tiled_fp32_linear`, `tiled_bf16_linear`) with zero dependency on `rollout/`; `rollout/cache/dsa_cache.project()` consults `indexer_tiles.get_active_tile()` directly, eliminating stale alias patching regardless of import order.
   - `determinism/tiled.py` owns `get_raw_forward(mod)` (re-exported by `training/sparse_output.py`), keeping `rollout/graph_decode.py` strictly below `training/`.
 - **Shared execution & audit primitives**:
-  - `rollout/backends.py` (`RolloutResult`, `run_rollout`, `rollout_sequential`, `rollout_batched`) and `training/step.py` (`TrainStepResult`, `make_single_batch`, `make_multi_batch`, `run_train_step`) are shared by both `training/trainer.py` and `bench/e2e.py`.
-  - `audit/kl0.py` (`TrainingAuditObserver`, `compare_logprobs`, `compare_logits`, `reduce_kl0_stats`, `merge_kl0_rep_stats`, `bits_diff`) unifies KL0 verification across training and E2E benchmarks.
+  - `rollout/backends.py` (`RolloutResult`, `decode_single_token_step`, `sample_single_sequence`, `rollout_sequential`, `rollout_batched`, `run_rollout`) and `training/step.py` (`TrainStepResult`, `make_single_batch`, `make_multi_batch`, `run_train_step`) are shared by both `training/trainer.py` and `bench/e2e.py`.
+  - `audit/kl0.py` (`TrainingAuditObserver` with pre-validation and atomic rollback, `compare_logprobs`, `compare_logits`, `reduce_kl0_stats`, `merge_kl0_rep_stats`, `bits_diff`) unifies KL0 verification across training and E2E benchmarks.
 - **Single-identity legacy compatibility shims**:
   - Legacy paths (`ops/*`, `cache/*`, `runtime/*`, and moved `determinism/{fast_mhc, det_logprob, resp_logprob, sparse_output}.py`) rebind `sys.modules[__name__] = _target` to their canonical modules so `isinstance`, module globals, and monkeypatches share a single module object. `python -m glm_kl0.runtime.trainer` remains supported.
 

@@ -132,8 +132,19 @@ class TrainingAuditObserver:
     def install(self) -> "TrainingAuditObserver":
         if self._installed:
             return self
-        self._orig_get_lp = self.loss_module.get_log_probs_and_entropy
-        orig_lp = self._orig_get_lp
+
+        # Pre-validate all dependencies and target attributes before mutating anything.
+        orig_lp = getattr(self.loss_module, "get_log_probs_and_entropy")
+        if not callable(orig_lp):
+            raise TypeError("loss_module.get_log_probs_and_entropy must be callable")
+
+        orig_step = None
+        if self.capture_grads:
+            if self.optimizer is None or self.model is None or self.snapshot_fn is None:
+                raise ValueError("capture_grads=True requires optimizer, model, and snapshot_fn")
+            orig_step = getattr(self.optimizer, "step")
+            if not callable(orig_step):
+                raise TypeError("optimizer.step must be callable")
 
         def _observing_get_lp(logits, **kw):
             if self.capturing and self.extract_logit_rows is not None:
@@ -146,22 +157,39 @@ class TrainingAuditObserver:
                     self.logprobs.append(lp_t.detach().float().clone().flatten())
             return out
 
-        self.loss_module.get_log_probs_and_entropy = _observing_get_lp
+        def _before_update(*args, **kw):
+            if self.capturing:
+                self.grad_snapshot = self.snapshot_fn(
+                    (k, p.main_grad) for k, p in self.model.named_parameters() if p.requires_grad
+                )
+            return orig_step(*args, **kw)
 
-        if self.capture_grads:
-            assert self.optimizer is not None and self.model is not None and self.snapshot_fn is not None
-            self._orig_step = self.optimizer.step
-            orig_step = self._orig_step
+        patched_loss = False
+        patched_opt = False
+        try:
+            self.loss_module.get_log_probs_and_entropy = _observing_get_lp
+            patched_loss = True
+            if self.capture_grads:
+                self.optimizer.step = _before_update
+                patched_opt = True
+        except Exception:
+            if patched_opt and self.optimizer is not None:
+                try:
+                    self.optimizer.step = orig_step
+                except Exception:
+                    pass
+            if patched_loss:
+                try:
+                    self.loss_module.get_log_probs_and_entropy = orig_lp
+                except Exception:
+                    pass
+            self._orig_get_lp = None
+            self._orig_step = None
+            self._installed = False
+            raise
 
-            def _before_update(*args, **kw):
-                if self.capturing:
-                    self.grad_snapshot = self.snapshot_fn(
-                        (k, p.main_grad) for k, p in self.model.named_parameters() if p.requires_grad
-                    )
-                return orig_step(*args, **kw)
-
-            self.optimizer.step = _before_update
-
+        self._orig_get_lp = orig_lp
+        self._orig_step = orig_step
         self._installed = True
         return self
 
