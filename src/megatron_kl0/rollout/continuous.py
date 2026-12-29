@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 import time
 from typing import Any, Callable, Sequence
 
-from megatron_kl0.config import KL0Config
+from megatron_kl0.config import KL0Config, parse_bool_env
 from megatron_kl0.integrations.megatron import RuntimeContext, get_tp_group
 from megatron_kl0.integrations.slime import forward_packed_batch, prepare_packed_batch
 
@@ -291,6 +291,26 @@ class ContinuousBatchScheduler:
         return ordered, metrics
 
 
+def make_request_seed(
+    base_seed: int,
+    step_idx: int,
+    request_id: int,
+    *,
+    step_stride: int = 1_048_576,
+) -> int:
+    """Derive a stable, collision-free per-request seed from ``(base_seed, step_idx, request_id)``.
+
+    Depends only on the logical ``request_id`` and ``step_idx`` (never on rank or slot
+    index), guaranteeing identical sampling draws if a request is placed on a different
+    rank or slot.
+    """
+    if step_idx < 0:
+        raise ValueError(f"step_idx must be >= 0, got {step_idx}")
+    if request_id < 0 or request_id >= step_stride:
+        raise ValueError(f"request_id must be in [0, {step_stride}), got {request_id}")
+    return int(base_seed) + int(step_idx) * int(step_stride) + int(request_id)
+
+
 def build_rollout_requests(
     prompts_local: Sequence[Sequence[int]],
     max_new_tokens: int | Sequence[int],
@@ -298,6 +318,8 @@ def build_rollout_requests(
     *,
     eos_token_ids: Sequence[int] | frozenset[int] | None = None,
     request_id_offset: int = 0,
+    request_ids: Sequence[int] | None = None,
+    step_idx: int = 0,
 ) -> list[RolloutRequest]:
     """Convenience constructor turning prompt lists and budgets into ``RolloutRequest`` objects."""
     eos_set = frozenset(int(t) for t in eos_token_ids) if eos_token_ids else frozenset()
@@ -309,40 +331,110 @@ def build_rollout_requests(
             raise ValueError(
                 f"max_new_tokens length ({len(budgets)}) != prompts_local length ({len(prompts_local)})"
             )
+    if request_ids is None:
+        req_ids = [request_id_offset + i for i in range(len(prompts_local))]
+    else:
+        req_ids = [int(x) for x in request_ids]
+        if len(req_ids) != len(prompts_local):
+            raise ValueError(
+                f"request_ids length ({len(req_ids)}) != prompts_local length ({len(prompts_local)})"
+            )
     return [
         RolloutRequest(
-            request_id=request_id_offset + i,
+            request_id=req_ids[i],
             prompt=tuple(int(t) for t in p),
             max_new_tokens=budgets[i],
-            seed=seed_base + i,
+            seed=make_request_seed(seed_base, step_idx, req_ids[i]),
             eos_token_ids=eos_set,
         )
         for i, p in enumerate(prompts_local)
     ]
 
 
-_CPU_SYNC_GROUP_CACHE: dict[int, Any] = {}
+_CPU_SYNC_GROUP_STATE: dict[str, Any] = {
+    "world_group": None,
+    "world_size": None,
+    "group": None,
+    "initialized": False,
+}
+
+
+def reset_cpu_sync_group(*, destroy: bool = False) -> None:
+    """Clear the cached CPU Gloo sync group (optionally destroying it if distinct from WORLD)."""
+    prev_group = _CPU_SYNC_GROUP_STATE["group"]
+    prev_world = _CPU_SYNC_GROUP_STATE["world_group"]
+    _CPU_SYNC_GROUP_STATE["world_group"] = None
+    _CPU_SYNC_GROUP_STATE["world_size"] = None
+    _CPU_SYNC_GROUP_STATE["group"] = None
+    _CPU_SYNC_GROUP_STATE["initialized"] = False
+    if destroy and prev_group is not None and prev_group is not prev_world:
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized():
+            dist.destroy_process_group(prev_group)
 
 
 def _get_cpu_sync_group(world_size: int):
-    """Return a cached Gloo process group for non-blocking CPU-side lockstep sync.
+    """Return a cached CPU Gloo process group bound to the current ``WORLD`` group.
 
     Running the 2-int ``[need_prefill, active_slots]`` MAX reduction over Gloo avoids
     inserting an NCCL collective + ``.item()`` GPU stall into the CUDA stream on every
     decode step, preserving full CPU-GPU pipelining identical to static batched decode.
+
+    Lifecycle and collective safety:
+    - Cache is bound to the current ``dist.group.WORLD`` object identity and ``world_size``;
+      destroying and recreating ``WORLD`` with the same ``world_size`` invalidates stale state.
+    - All ranks collectively agree via ``WORLD`` (``ReduceOp.MIN``) on whether Gloo is
+      enabled and available before calling ``dist.new_group(backend="gloo")``.
+    - Exceptions from ``dist.new_group`` are never swallowed into a single-rank fallback,
+      preventing asymmetric Gloo/NCCL collective divergence across ranks.
     """
+    import torch
     import torch.distributed as dist
 
     if world_size <= 1 or not (dist.is_available() and dist.is_initialized()):
+        reset_cpu_sync_group()
         return None
-    cached = _CPU_SYNC_GROUP_CACHE.get(world_size)
-    if cached is not None:
-        return cached
-    try:
-        grp = dist.new_group(ranks=list(range(world_size)), backend="gloo")
-    except Exception:
-        grp = False
-    _CPU_SYNC_GROUP_CACHE[world_size] = grp
+
+    world_group = getattr(getattr(dist, "group", None), "WORLD", None)
+    if (
+        _CPU_SYNC_GROUP_STATE["initialized"]
+        and _CPU_SYNC_GROUP_STATE["world_group"] is world_group
+        and _CPU_SYNC_GROUP_STATE["world_size"] == world_size
+    ):
+        return _CPU_SYNC_GROUP_STATE["group"]
+
+    reset_cpu_sync_group()
+
+    backend = str(dist.get_backend(world_group)).lower() if hasattr(dist, "get_backend") else ""
+    want_cpu_sync = parse_bool_env("MEGATRON_KL0_CPU_SYNC", True)
+    if backend == "gloo":
+        grp = world_group if want_cpu_sync else None
+        _CPU_SYNC_GROUP_STATE.update(
+            world_group=world_group, world_size=world_size, group=grp, initialized=True
+        )
+        return grp
+
+    gloo_ok = bool(want_cpu_sync and hasattr(dist, "is_gloo_available") and dist.is_gloo_available())
+    agree_dev = torch.device("cuda") if backend == "nccl" else torch.device("cpu")
+    agree = torch.tensor([1 if gloo_ok else 0], dtype=torch.int64, device=agree_dev)
+    dist.all_reduce(agree, op=dist.ReduceOp.MIN)
+    if int(agree.item()) == 0:
+        _CPU_SYNC_GROUP_STATE.update(
+            world_group=world_group, world_size=world_size, group=None, initialized=True
+        )
+        return None
+
+    grp = dist.new_group(ranks=list(range(world_size)), backend="gloo")
+    non_member = getattr(getattr(dist, "GroupMember", None), "NON_GROUP_MEMBER", None)
+    if grp is None or (non_member is not None and grp is non_member):
+        raise RuntimeError(
+            "dist.new_group(backend='gloo') returned no valid process group after "
+            "collective agreement across WORLD"
+        )
+    _CPU_SYNC_GROUP_STATE.update(
+        world_group=world_group, world_size=world_size, group=grp, initialized=True
+    )
     return grp
 
 
@@ -449,7 +541,7 @@ def rollout_continuous(
     prefill_events: list[tuple[Any, Any]] = []
 
     cpu_group = _get_cpu_sync_group(ctx.world_size) if distributed else None
-    use_cpu_sync = distributed and (cpu_group is not None) and (cpu_group is not False)
+    use_cpu_sync = distributed and (cpu_group is not None)
 
     with torch.no_grad():
         m.eval()
@@ -649,5 +741,7 @@ __all__ = [
     "ContinuousRolloutResult",
     "RolloutRequest",
     "build_rollout_requests",
+    "make_request_seed",
+    "reset_cpu_sync_group",
     "rollout_continuous",
 ]

@@ -136,7 +136,7 @@ def init_runtime(
     calls: list[int] = []
     kernel = sparse_mla.sparse_mla_bwd
     if install_dsa_bwd:
-        mode = dsa_backend or os.getenv("DSA_BACKEND", os.getenv("MODE", "persistent"))
+        mode = dsa_backend or os.getenv("DSA_BACKEND", "persistent")
         assert mode in ("atomic", "blocked", "persistent"), f"Unsupported DSA mode: {mode}"
         if mode != "atomic":
             if dsa_bwd_resolver is None:

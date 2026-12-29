@@ -19,6 +19,8 @@ from megatron_kl0.rollout.continuous import (
     ContinuousRolloutResult,
     RolloutRequest,
     build_rollout_requests,
+    make_request_seed,
+    reset_cpu_sync_group,
     rollout_continuous,
 )
 
@@ -400,6 +402,8 @@ __all__ = [
     "build_rollout_requests",
     "decode_single_token_step",
     "get_sample_logprob_fn",
+    "make_request_seed",
+    "reset_cpu_sync_group",
     "rollout_batched",
     "rollout_continuous",
     "rollout_sequential",

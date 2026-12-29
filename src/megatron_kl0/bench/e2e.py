@@ -32,6 +32,8 @@ from megatron_kl0.integrations.slime import get_slime_loss_module
 from megatron_kl0.rollout.backends import (
     build_rollout_requests,
     get_sample_logprob_fn,
+    make_request_seed,
+    reset_cpu_sync_group,
     rollout_continuous,
     run_rollout,
 )
@@ -204,7 +206,11 @@ def main():
             cb_gen_tokens_trials = []
             cb_slot_util_trials = []
             cb_last_metrics = None
+            rep_stats = []
             kl0_stats = None
+
+            base_seed = 9000 if backend == "native_train" else 4242
+            req_ids_local = [j * world_size + rank for j in range(b_local)]
 
             for rep in range(repeats + 1):
                 is_warmup = rep == 0
@@ -212,14 +218,15 @@ def main():
                 torch.cuda.synchronize()
                 torch.cuda.reset_peak_memory_stats()
 
-                seed_base = (9000 if backend == "native_train" else 4242) + step_counter * 16 + rank
+                seed_base = make_request_seed(base_seed, step_counter, rank)
                 if continuous_batch:
                     reqs_local = build_rollout_requests(
                         prompts_local,
                         budgets_local,
-                        seed_base,
+                        base_seed,
                         eos_token_ids=eos_token_ids,
-                        request_id_offset=rank * b_local,
+                        request_ids=req_ids_local,
+                        step_idx=step_counter,
                     )
                     cb_res = rollout_continuous(
                         ctx,
@@ -325,6 +332,7 @@ def main():
                         max_token_stops=g_max_stops,
                     )
 
+                kl0_rep = None
                 if do_check:
                     s_cat = torch.cat(rollout_lps)
                     t_cat = torch.cat(observer.logprobs)
@@ -333,14 +341,28 @@ def main():
                         f"expected=({expected_local_toks},)"
                     )
                     local_stats = compare_logprobs(s_cat, t_cat)
-                    reduced = reduce_kl0_stats(local_stats)
-                    kl0_stats = merge_kl0_rep_stats(kl0_stats, reduced, rep)
+                    kl0_rep = reduce_kl0_stats(local_stats)
+                    kl0_stats = merge_kl0_rep_stats(kl0_stats, kl0_rep, rep)
                     if strict_kl0:
-                        assert reduced["bit_diffs"] == 0, (
+                        assert kl0_rep["bit_diffs"] == 0, (
                             f"Strict KL0 check failed on backend={backend} continuous={int(continuous_batch)} "
                             f"R={resp_len} B={b_global} rep={rep}: "
-                            f"bit_diffs={reduced['bit_diffs']} max_abs={reduced['max_abs_lp_diff']}"
+                            f"bit_diffs={kl0_rep['bit_diffs']} max_abs={kl0_rep['max_abs_lp_diff']}"
                         )
+
+                rep_entry = dict(
+                    rep=rep,
+                    step=step_counter,
+                    is_warmup=is_warmup,
+                    rollout_ms=r_max,
+                    prefill_ms=pre_max,
+                    decode_ms=dec_max,
+                    train_ms=t_max,
+                    peak_gib=pk_max,
+                    continuous_metrics=dict(cb_last_metrics) if cb_last_metrics is not None else None,
+                    kl0_check=kl0_rep,
+                )
+                rep_stats.append(rep_entry)
 
                 if not is_warmup:
                     rollout_times.append(r_max)
@@ -361,6 +383,7 @@ def main():
             rec = dict(
                 backend=backend,
                 continuous_batch=continuous_batch,
+                per_request_rng=per_request_rng,
                 prompt_len=prompt_len,
                 prompt_lens=prompt_lens_cycle,
                 response_len=resp_len,
@@ -380,6 +403,7 @@ def main():
                 rollout_tok_per_s=(gen_toks / (r_med / 1000.0)) if r_med > 0 else 0.0,
                 e2e_tok_per_s=(gen_toks / (e2e_med / 1000.0)) if e2e_med > 0 else 0.0,
                 continuous_metrics=cb_last_metrics,
+                rep_stats=rep_stats,
                 kl0_check=kl0_stats,
                 rollout_trials=rollout_times,
                 train_trials=train_times,
@@ -392,6 +416,7 @@ def main():
                         f" cb_slots={slot_cap_local * world_size} "
                         f"dec_steps={cb_last_metrics['decode_steps']} "
                         f"util={cb_last_metrics['slot_utilization']:.3f} "
+                        f"eos={cb_last_metrics['eos_stops']} "
                         f"gen_toks={gen_toks}"
                     )
                 print(
@@ -407,6 +432,7 @@ def main():
         summary = dict(
             backend=backend,
             continuous_batch=continuous_batch,
+            per_request_rng=per_request_rng,
             preset=os.getenv("KL0_PRESET", "default"),
             config=asdict(cfg),
             installed_patches=installed_info,
@@ -420,6 +446,7 @@ def main():
 
     dist.barrier()
     dist.destroy_process_group()
+    reset_cpu_sync_group()
 
 
 if __name__ == "__main__":

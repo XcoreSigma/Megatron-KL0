@@ -18,7 +18,7 @@ We tested a four-layer GLM-5.3-Flash model with real BF16 weights on four H200 G
 | Training speed | Computing log probabilities and projecting logits only for the response cut median step time from **2,472 ms to 392 ms** for 16-token responses. | [Training benchmarks](docs/reports/train_accel.md) |
 | Rollout and training time | With 64 responses of 512 tokens each, a step took **9.90 s** with piecewise CUDA graphs and **11.67 s** with deterministic SGLang 0.5.21 plus Megatron training. The SGLang estimate excludes weight synchronization. | [End-to-end comparison](docs/reports/e2e_bench.md) |
 | Throughput | With 512 responses of 512 tokens each, rollout reached **16,571 tokens/s**. Including training, throughput was **4,776 tokens/s** with 62.77 GiB peak GPU memory. | [Batch scaling](docs/reports/e2e_bench.md) |
-| Continuous batching | On heavy-tailed 128-request workloads (budgets 64–512 tokens), slot-based continuous batching with piecewise CUDA graphs sped up rollout by **1.29×–1.89×** vs. static waves at identical slot memory (55.80–56.06 GiB) with **0 bit diffs** across all **181,134** checked log probabilities (including post-update steps, heterogeneous prompts, and EOS early stopping). | [Architecture notes](docs/ARCHITECTURE.md) |
+| Continuous batching | On heavy-tailed 128-request workloads (budgets 64–512 tokens; 16,384 or 24,576 actual tokens), slot-based continuous batching with piecewise CUDA graphs was **1.29×–1.89×** faster than fixed-length 512-token full-padded static-wave estimates (2× `512:64` or 4× `512:32` single-wave medians, 65,536 padded tokens; not same-request per-wave runs) at matching slot memory (55.80–56.06 GiB). Across the five final runs (**184,852** checked positions, including **163,840** in the 128-request runs) and five additional controlled-EOS / NCCL-sync runs (**27,420** checked positions with **139** GPU EOS stops across pre- and post-update steps), all sampled-token log probabilities had **0 bit diffs**. | [Architecture notes](docs/ARCHITECTURE.md) |
 
 In a separate [single-GPU sparse attention benchmark](docs/reports/dsa_persistent_bwd.md) with 4,096 synthetic tokens, the deterministic backward kernel took **25.55 ms** compared with **51.86 ms** for the native atomic kernel.
 
@@ -57,7 +57,7 @@ with install_kl0(model, cfg) as report:
 
 Use the [verified software environment](#verified-software-environment) and a four-layer GLM-5.3-Flash checkpoint. Replace the example paths and GPU IDs with your own. Each line of the prompt JSONL file should contain a `prompt` array with text in `prompt[0].content`. Choose a new `RUN_DIR` for every run.
 
-Each `CASES` entry has the form `response_length:global_batch_size`. For example, `512:64` generates 64 responses of 512 tokens each. The benchmark compares sampled-token log probabilities on the first rollout and again after the optimizer updates the weights. With the default strict checks, any mismatch stops the run. Look for `"bit_diffs": 0` in `RUN_DIR/<backend>_summary.json`.
+Each `CASES` entry has the form `response_length:global_batch_size`. For example, `512:64` generates 64 responses of 512 tokens each. The benchmark compares sampled-token log probabilities on the first rollout and again after the optimizer updates the weights. With the default strict checks, any mismatch stops the run. Look for `"bit_diffs": 0` in `RUN_DIR/<backend>_summary.json` (or `RUN_DIR/<backend>_continuous_summary.json` when `CONTINUOUS_BATCH=1`).
 
 ```bash
 # Batched decoding with piecewise CUDA graphs (default)
@@ -74,6 +74,7 @@ HF_CHECKPOINT=/path/to/GLM-5.3-Flash-4layers \
 PROMPT_DATA=/path/to/prompts.jsonl \
 RUN_DIR=/local/e2e-cb-run \
 CONTINUOUS_BATCH=1 SLOT_CAPACITY=32 RESP_BUDGETS=64,64,64,64,64,64,128,512 \
+EOS_TOKEN_IDS=auto PER_REQUEST_RNG=1 \
 ROLLOUT_BACKEND=piecewise_graph CASES=512:128 REPEATS=3 CHECK_KL0=1 \
 bash scripts/run_e2e.sh
 

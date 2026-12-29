@@ -12,7 +12,10 @@ from megatron_kl0.integrations.megatron import RuntimeContext
 from megatron_kl0.rollout.continuous import (
     ContinuousBatchScheduler,
     RolloutRequest,
+    _get_cpu_sync_group,
     build_rollout_requests,
+    make_request_seed,
+    reset_cpu_sync_group,
 )
 
 
@@ -297,6 +300,180 @@ class TestVariableLengthTrainingAndE2EHelpers(unittest.TestCase):
         self.assertEqual(reqs[1].max_new_tokens, 16)
         with self.assertRaises(ValueError):
             build_rollout_requests([[1, 2], [3, 4]], [8], seed_base=50)
+        with self.assertRaises(ValueError):
+            build_rollout_requests([[1, 2], [3, 4]], [8, 16], seed_base=50, request_ids=[0])
+
+    def test_per_request_seed_uniqueness_and_rank_slot_invariance(self):
+        # EP4, B=128 across 6 steps: all 128 * 6 = 768 seeds must be strictly unique.
+        world_size = 4
+        b_local = 32
+        base_seed = 4242
+        seen_seeds = set()
+        for step in range(6):
+            for rank in range(world_size):
+                req_ids = [j * world_size + rank for j in range(b_local)]
+                prompts = [[10, 11] for _ in range(b_local)]
+                reqs = build_rollout_requests(
+                    prompts,
+                    16,
+                    base_seed,
+                    request_ids=req_ids,
+                    step_idx=step,
+                )
+                for req in reqs:
+                    self.assertNotIn(req.seed, seen_seeds)
+                    seen_seeds.add(req.seed)
+        self.assertEqual(len(seen_seeds), world_size * b_local * 6)
+
+        # Moving logical request 42 from rank 0 slot 0 to rank 3 slot 7 preserves exact seed & draws.
+        req_a = build_rollout_requests([[1, 2, 3]], [5], base_seed, request_ids=[42], step_idx=2)[0]
+        req_b = build_rollout_requests(
+            [[9, 9], [1, 2, 3]], [2, 5], base_seed, request_ids=[7, 42], step_idx=2
+        )[1]
+        self.assertEqual(req_a.seed, req_b.seed)
+        self.assertEqual(req_a.seed, make_request_seed(base_seed, 2, 42))
+
+        def _rng_stream(req: RolloutRequest, step: int) -> int:
+            # Deterministic draw keyed solely on req.seed and decode step.
+            return (req.seed * 31 + step * 17) % 10000
+
+        sched_a = ContinuousBatchScheduler([req_a], slot_capacity=1)
+        _simulate_distributed_lockstep([sched_a], _rng_stream)
+        comp_a, _ = sched_a.finalize()
+
+        sched_b = ContinuousBatchScheduler(
+            [
+                RolloutRequest(7, (9, 9), 2, make_request_seed(base_seed, 2, 7)),
+                req_b,
+            ],
+            slot_capacity=2,
+        )
+        _simulate_distributed_lockstep([sched_b], _rng_stream)
+        comp_b, _ = sched_b.finalize()
+        self.assertEqual(comp_a[0].tokens, comp_b[1].tokens)
+
+        with self.assertRaises(ValueError):
+            make_request_seed(4242, -1, 0)
+        with self.assertRaises(ValueError):
+            make_request_seed(4242, 0, -1)
+        with self.assertRaises(ValueError):
+            make_request_seed(4242, 0, 1_048_576)
+
+
+class TestCpuSyncGroupLifecycle(unittest.TestCase):
+    def _make_fake_torch_dist(
+        self,
+        *,
+        backend: str = "nccl",
+        gloo_available: bool = True,
+        agree_value: int | None = None,
+        new_group_fn=None,
+    ):
+        class _FakeTensor:
+            def __init__(self, val, device):
+                self.val = int(val)
+                self.device = device
+
+            def item(self):
+                return self.val
+
+        world_holder = {"world": object(), "initialized": True}
+        created = []
+        destroyed = []
+
+        def _default_new_group(ranks=None, backend=None):
+            g = ("gloo_group", len(created), tuple(ranks), backend)
+            created.append(g)
+            return g
+
+        def _all_reduce(t, op=None, group=None):
+            if agree_value is not None:
+                t.val = min(t.val, agree_value)
+
+        fake_dist = types.ModuleType("torch.distributed")
+        fake_dist.ReduceOp = types.SimpleNamespace(MIN="MIN", MAX="MAX")
+        fake_dist.GroupMember = types.SimpleNamespace(NON_GROUP_MEMBER=object())
+        fake_dist.group = types.SimpleNamespace(WORLD=world_holder["world"])
+        fake_dist.is_available = lambda: True
+        fake_dist.is_initialized = lambda: world_holder["initialized"]
+        fake_dist.get_backend = lambda grp=None: backend
+        fake_dist.is_gloo_available = lambda: gloo_available
+        fake_dist.all_reduce = _all_reduce
+        fake_dist.new_group = new_group_fn or _default_new_group
+        fake_dist.destroy_process_group = lambda grp=None: destroyed.append(grp)
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.int64 = "int64"
+        fake_torch.device = lambda d: d
+        fake_torch.tensor = lambda vals, dtype=None, device=None: _FakeTensor(vals[0], device)
+        fake_torch.distributed = fake_dist
+        return fake_torch, fake_dist, world_holder, created, destroyed
+
+    def tearDown(self):
+        reset_cpu_sync_group()
+
+    def test_world_rebuild_with_same_world_size_invalidates_cache(self):
+        fake_torch, fake_dist, world_holder, created, destroyed = self._make_fake_torch_dist()
+        with patch.dict(sys.modules, {"torch": fake_torch, "torch.distributed": fake_dist}):
+            g1 = _get_cpu_sync_group(4)
+            self.assertIs(g1, created[0])
+            # Cached hit within same WORLD
+            self.assertIs(_get_cpu_sync_group(4), g1)
+            self.assertEqual(len(created), 1)
+
+            # Rebuild WORLD with the SAME world_size=4 -> must create a fresh Gloo group
+            new_world = object()
+            world_holder["world"] = new_world
+            fake_dist.group.WORLD = new_world
+            g2 = _get_cpu_sync_group(4)
+            self.assertEqual(len(created), 2)
+            self.assertIs(g2, created[1])
+            self.assertIsNot(g2, g1)
+
+            # Explicit reset with destroy=True destroys subgroup without destroying WORLD
+            reset_cpu_sync_group(destroy=True)
+            self.assertEqual(destroyed, [g2])
+
+    def test_collective_opt_out_and_asymmetric_new_group_failure(self):
+        # 1) Collective opt-out (e.g. one rank lacks gloo -> MIN=0 across WORLD): returns None, no new_group call
+        fake_torch, fake_dist, world_holder, created, _ = self._make_fake_torch_dist(agree_value=0)
+        with patch.dict(sys.modules, {"torch": fake_torch, "torch.distributed": fake_dist}):
+            self.assertIsNone(_get_cpu_sync_group(4))
+            self.assertEqual(len(created), 0)
+
+            # Rebuilding WORLD with agreement restored must NOT stay stuck at None
+            new_world = object()
+            world_holder["world"] = new_world
+            fake_dist.group.WORLD = new_world
+            fake_dist.all_reduce = lambda t, op=None, group=None: None
+            g_recovered = _get_cpu_sync_group(4)
+            self.assertEqual(len(created), 1)
+            self.assertIs(g_recovered, created[0])
+
+        # 2) Asymmetric new_group failure must propagate (never silently fall back on one rank or cache False)
+        reset_cpu_sync_group()
+        calls = {"n": 0}
+
+        def _flaky_new_group(ranks=None, backend=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("asymmetric gloo init failure")
+            return ("gloo_retry_ok", tuple(ranks), backend)
+
+        fake_torch2, fake_dist2, _, _, _ = self._make_fake_torch_dist(new_group_fn=_flaky_new_group)
+        with patch.dict(sys.modules, {"torch": fake_torch2, "torch.distributed": fake_dist2}):
+            with self.assertRaisesRegex(RuntimeError, "asymmetric gloo init failure"):
+                _get_cpu_sync_group(4)
+            # Failed init was NOT permanently cached; retry succeeds cleanly.
+            g_ok = _get_cpu_sync_group(4)
+            self.assertEqual(g_ok, ("gloo_retry_ok", (0, 1, 2, 3), "gloo"))
+
+        # 3) WORLD already using gloo backend reuses WORLD without creating a subgroup
+        reset_cpu_sync_group()
+        fake_torch3, fake_dist3, _, created3, _ = self._make_fake_torch_dist(backend="gloo")
+        with patch.dict(sys.modules, {"torch": fake_torch3, "torch.distributed": fake_dist3}):
+            self.assertIs(_get_cpu_sync_group(4), fake_dist3.group.WORLD)
+            self.assertEqual(len(created3), 0)
 
 
 if __name__ == "__main__":

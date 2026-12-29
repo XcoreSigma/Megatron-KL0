@@ -17,9 +17,6 @@ def parse_bool_env(name: str, default: bool = False) -> bool:
     return raw.strip().lower() not in ("", "0", "false", "no", "off")
 
 
-_flag = parse_bool_env
-
-
 VALID_ROLLOUT_BACKENDS = ("seq", "batched_eager", "piecewise_graph", "native_train")
 
 
