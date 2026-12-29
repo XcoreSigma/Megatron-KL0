@@ -51,18 +51,16 @@ Key structural invariants:
 - **Shared execution & audit primitives**:
   - `rollout/backends.py` (`RolloutResult`, `decode_single_token_step`, `sample_single_sequence`, `rollout_sequential`, `rollout_batched`, `run_rollout`) and `training/step.py` (`TrainStepResult`, `make_single_batch`, `make_multi_batch`, `run_train_step`) are shared by both `training/trainer.py` and `bench/e2e.py`.
   - `audit/kl0.py` (`TrainingAuditObserver` with pre-validation and atomic rollback, `compare_logprobs`, `compare_logits`, `reduce_kl0_stats`, `merge_kl0_rep_stats`, `bits_diff`) unifies KL0 verification across training and E2E benchmarks.
-- **Single-identity legacy compatibility shims**:
-  - Legacy paths (`ops/*`, `cache/*`, `runtime/*`, and moved `determinism/{fast_mhc, det_logprob, resp_logprob, sparse_output}.py`) rebind `sys.modules[__name__] = _target` to their canonical modules so `isinstance`, module globals, and monkeypatches share a single module object. `python -m megatron_kl0.runtime.trainer` remains supported.
 
 ## Patch Lifecycle & Presets
 
 - **Centralized Installer (`megatron_kl0.installer.install_kl0`, re-exported as `megatron_kl0.install_kl0`)**:
   - Mounts all enabled operator/determinism patches in-memory without touching upstream Megatron-LM, `slime`, FLA, or TileLang files on disk.
   - Returns an `InstallReport` (a `dict` subclass) backed by `PatchRegistry` (`src/megatron_kl0/patch_registry.py`), supporting atomic rollback on installation failure and LIFO restoration via `report.uninstall()` or context-manager usage (`with install_kl0(model, cfg) as report:`).
-  - Automatically preserves any attached `sparse_mla.sparse_mla_bwd` call observer (`integrations/megatron.attach_dsa_bwd_observer`) via `_glm_kl0_rebind`.
+  - Automatically preserves any attached `sparse_mla.sparse_mla_bwd` call observer (`integrations/megatron.attach_dsa_bwd_observer`) via `_megatron_kl0_rebind`.
   - Standalone DSA backward installation is also available via `install_dsa_backward(cfg)` (e.g. for `native_train` baselines).
 - **Two Explicit Presets (`KL0Config.preset` / `KL0_PRESET`)**:
-  - `p2` (default): Fastest strict KL0 (`fast_mhc=True`, `fast_dsa=True`, `fast_moe_pad=True`, `triton_det_logprob=True`, `piecewise_graph_decode=True`, `moe_mask_dummy=True`, `rollout_backend="piecewise_graph"`).
+  - `default`: Fastest strict KL0 (`fast_mhc=True`, `fast_dsa=True`, `fast_moe_pad=True`, `triton_det_logprob=True`, `piecewise_graph_decode=True`, `moe_mask_dummy=True`, `rollout_backend="piecewise_graph"`).
   - `compat`: Designed to match the historical `train-rows/floor` operator stack (`mhc_tiles`, `sparse_order`, `fixed_moe`, chunked `LP_CHUNK=1` logprob, sequential `CompactDSA` + `KdaRollout`). Verified on same-run sampler/trainer KL0 (`16:4`) before FLA pinning; step-by-step grad/param/Adam cross-auditing of the current commit against historical `train-rows/floor` has not been re-run.
 
 ## Root Causes Solved

@@ -23,7 +23,7 @@ In a separate [single-GPU sparse attention benchmark](docs/reports/dsa_persisten
 
 ## Quick Start
 
-### Installation and migration from glm-kl0
+### Installation
 
 ```bash
 git clone https://github.com/XcoreSigma/Megatron-KL0.git
@@ -31,9 +31,7 @@ cd Megatron-KL0
 python3 -m pip install -e .
 ```
 
-The distribution is `megatron-kl0` and the Python package is `megatron_kl0`. If you previously installed the `glm-kl0` distribution, uninstall it before installing this checkout to avoid overlapping files. Existing clones can update their remote with `git remote set-url origin git@github.com:XcoreSigma/Megatron-KL0.git`.
-
-Existing `glm_kl0` imports and `python -m glm_kl0.runtime.trainer` remain supported. Both package names share the same modules and patch state. The `KL0_*` variables, `KL0Config`, `install_kl0()`, and `GLM_KL0_E2E` log markers are unchanged.
+The distribution is `megatron-kl0` and the Python package is `megatron_kl0`.
 
 ### Run the CPU tests
 

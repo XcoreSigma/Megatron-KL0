@@ -1,5 +1,5 @@
 #!/bin/bash
-# Public reproducible P2 end-to-end rollout + training benchmark & strict-KL0 verifier.
+# Public reproducible end-to-end rollout + training benchmark & strict-KL0 verifier.
 # Supports ROLLOUT_BACKEND=piecewise_graph | batched_eager | seq | native_train.
 set -euo pipefail
 
@@ -27,10 +27,10 @@ export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-lo}
 export NCCL_CUMEM_ENABLE=0
 export PYTHONHASHSEED=42 OMP_NUM_THREADS=2 TOKENIZERS_PARALLELISM=false
 
-# Default P2 E2E configuration.
+# Default E2E configuration.
 # Leave ROLLOUT_BACKEND unset unless explicitly provided so KL0_PRESET=compat (-> seq)
-# and P2_GRAPH=0 (-> batched_eager) resolve automatically inside Python.
-export KL0_PRESET=${KL0_PRESET:-p2}
+# and PIECEWISE_GRAPH=0 (-> batched_eager) resolve automatically inside Python.
+export KL0_PRESET=${KL0_PRESET:-default}
 export DSA_BACKEND=${DSA_BACKEND:-persistent}
 export CASES=${CASES:-16:4,512:4,512:64}
 export REPEATS=${REPEATS:-1}
@@ -38,7 +38,7 @@ export CHECK_KL0=${CHECK_KL0:-1}
 export STRICT_KL0=${STRICT_KL0:-1}
 export MEM_FRACTION=${MEM_FRACTION:-0.80}
 
-EFFECTIVE_BACKEND=$(printf '%s' "${ROLLOUT_BACKEND:-${E2E_MODE:-}}" | tr '[:upper:]' '[:lower:]')
+EFFECTIVE_BACKEND=$(printf '%s' "${ROLLOUT_BACKEND:-}" | tr '[:upper:]' '[:lower:]')
 if [[ "$EFFECTIVE_BACKEND" == "native_train" ]]; then
   DET_MODE=${DET_MODE:-0}
   LP_CHUNK=${LP_CHUNK:-256}

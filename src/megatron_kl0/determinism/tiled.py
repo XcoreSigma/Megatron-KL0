@@ -7,9 +7,9 @@ except ImportError:
 
 def split_forward(mod, tile: int = 128):
     original = mod.forward
-    if not hasattr(mod, "_glm_kl0_raw_forward"):
-        mod._glm_kl0_raw_forward = original
-        mod._glm_kl0_tiled_set_raw = True
+    if not hasattr(mod, "_megatron_kl0_raw_forward"):
+        mod._megatron_kl0_raw_forward = original
+        mod._megatron_kl0_tiled_set_raw = True
 
     def tiled(x, *args, **kwargs):
         if x.numel() // x.shape[-1] <= tile:
@@ -28,16 +28,16 @@ def split_forward(mod, tile: int = 128):
 
 def get_raw_forward(mod):
     """Return the un-tiled forward callable if ``mod`` was wrapped by ``split_forward``."""
-    return getattr(mod, "_glm_kl0_raw_forward", mod.forward)
+    return getattr(mod, "_megatron_kl0_raw_forward", mod.forward)
 
 
 def restore_forward(mod, original) -> None:
-    """Restore ``mod.forward`` and remove any ``_glm_kl0_raw_forward`` added by ``split_forward``."""
+    """Restore ``mod.forward`` and remove any ``_megatron_kl0_raw_forward`` added by ``split_forward``."""
     mod.forward = original
-    if getattr(mod, "_glm_kl0_tiled_set_raw", False):
-        if hasattr(mod, "_glm_kl0_raw_forward"):
-            delattr(mod, "_glm_kl0_raw_forward")
-        delattr(mod, "_glm_kl0_tiled_set_raw")
+    if getattr(mod, "_megatron_kl0_tiled_set_raw", False):
+        if hasattr(mod, "_megatron_kl0_raw_forward"):
+            delattr(mod, "_megatron_kl0_raw_forward")
+        delattr(mod, "_megatron_kl0_tiled_set_raw")
 
 
 def install(model, mode: str, *, tile: int = 128):

@@ -80,8 +80,9 @@ class TestConfigAndIntegrity(unittest.TestCase):
             "RESP_ONLY_LP": "0",
             "CAUSAL_DIAG": "false",
             "PIN_FLA_AUTOTUNE": "0",
-            "P2_OPT": "0",
-            "P2_GRAPH": "0",
+            "FAST_MHC": "0",
+            "FAST_DSA": "0",
+            "PIECEWISE_GRAPH": "0",
             "FAST_MOE_PAD": "0",
             "MOE_MASK_DUMMY": "0",
         }
@@ -101,9 +102,14 @@ class TestConfigAndIntegrity(unittest.TestCase):
         self.assertFalse(cfg.moe_mask_dummy)
 
     def test_presets_and_env(self):
-        p2 = KL0Config.preset("p2")
-        self.assertTrue(p2.fast_mhc and p2.fast_dsa and p2.fast_moe_pad and p2.triton_det_logprob)
-        self.assertEqual(p2.rollout_backend, "piecewise_graph")
+        default_cfg = KL0Config.preset("default")
+        self.assertTrue(
+            default_cfg.fast_mhc
+            and default_cfg.fast_dsa
+            and default_cfg.fast_moe_pad
+            and default_cfg.triton_det_logprob
+        )
+        self.assertEqual(default_cfg.rollout_backend, "piecewise_graph")
 
         compat = KL0Config.preset("compat")
         self.assertFalse(compat.fast_mhc)
@@ -122,22 +128,19 @@ class TestConfigAndIntegrity(unittest.TestCase):
         self.assertEqual(cfg.rollout_backend, "seq")
         self.assertAlmostEqual(cfg.mem_fraction, 0.75)
 
-        # P0-1: native_train, P2_GRAPH=0, empty ROLLOUT_BACKEND, and aliases
         with patch.dict(os.environ, {"ROLLOUT_BACKEND": "native_train"}, clear=False):
             cfg_native = KL0Config.from_env()
         self.assertEqual(cfg_native.rollout_backend, "native_train")
 
-        with patch.dict(os.environ, {"P2_GRAPH": "0", "ROLLOUT_BACKEND": ""}, clear=False):
+        with patch.dict(os.environ, {"PIECEWISE_GRAPH": "0", "ROLLOUT_BACKEND": ""}, clear=False):
             os.environ.pop("KL0_PRESET", None)
             cfg_eager = KL0Config.from_env()
         self.assertEqual(cfg_eager.rollout_backend, "batched_eager")
 
-        with patch.dict(os.environ, {"ROLLOUT_BACKEND": "kl0_seq"}, clear=False):
-            cfg_alias = KL0Config.from_env()
-        self.assertEqual(cfg_alias.rollout_backend, "seq")
-
         with self.assertRaises(ValueError):
             KL0Config.preset("nonexistent")
+        with self.assertRaises(ValueError):
+            KL0Config.preset("p2")
 
     def test_invalid_config_rejected(self):
         with self.assertRaises(ValueError):

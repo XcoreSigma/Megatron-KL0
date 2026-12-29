@@ -1,10 +1,8 @@
-"""Architecture regression tests: layer DAG, legacy single-identity shims, and shared paths."""
+"""Architecture regression tests: layer DAG and shared execution paths."""
 from __future__ import annotations
 
 import ast
-import importlib
 from pathlib import Path
-import runpy
 import sys
 import types
 import unittest
@@ -17,56 +15,6 @@ from megatron_kl0.integrations.megatron import RuntimeContext, attach_dsa_bwd_ob
 from megatron_kl0.rollout.backends import RolloutResult, run_rollout
 
 SRC_ROOT = Path(__file__).resolve().parent.parent / "src" / "megatron_kl0"
-
-# Canonical legacy-to-new single-identity module alias map.
-LEGACY_ALIAS_PAIRS: tuple[tuple[str, str], ...] = (
-    # ops -> kernels
-    ("megatron_kl0.ops.persistent_bwd", "megatron_kl0.kernels.persistent_bwd"),
-    ("megatron_kl0.ops.persistent_dsa", "megatron_kl0.kernels.persistent_dsa"),
-    ("megatron_kl0.ops.private_bwd", "megatron_kl0.kernels.private_bwd"),
-    ("megatron_kl0.ops.blocked_dsa", "megatron_kl0.kernels.blocked_dsa"),
-    ("megatron_kl0.ops.causal_kda", "megatron_kl0.kernels.causal_kda"),
-    ("megatron_kl0.ops.fast_dsa", "megatron_kl0.kernels.fast_dsa"),
-    ("megatron_kl0.ops.sparse_order", "megatron_kl0.kernels.sparse_order"),
-    # determinism moved modules -> kernels / training
-    ("megatron_kl0.determinism.fast_mhc", "megatron_kl0.kernels.fast_mhc"),
-    ("megatron_kl0.determinism.det_logprob", "megatron_kl0.kernels.det_logprob"),
-    ("megatron_kl0.determinism.resp_logprob", "megatron_kl0.training.resp_logprob"),
-    ("megatron_kl0.determinism.sparse_output", "megatron_kl0.training.sparse_output"),
-    # cache -> rollout / rollout.cache
-    ("megatron_kl0.cache.dsa_cache", "megatron_kl0.rollout.cache.dsa_cache"),
-    ("megatron_kl0.cache.dsa_pools", "megatron_kl0.rollout.cache.dsa_pools"),
-    ("megatron_kl0.cache.compact_dsa", "megatron_kl0.rollout.cache.compact_dsa"),
-    ("megatron_kl0.cache.kda_cache", "megatron_kl0.rollout.cache.kda_cache"),
-    ("megatron_kl0.cache.batched_cache", "megatron_kl0.rollout.cache.batched_cache"),
-    ("megatron_kl0.cache.batched_cache_v2", "megatron_kl0.rollout.cache.batched_cache_v2"),
-    ("megatron_kl0.cache.graph_decode", "megatron_kl0.rollout.graph_decode"),
-    ("megatron_kl0.cache.sampling", "megatron_kl0.rollout.sampling"),
-    # runtime -> training / rollout
-    ("megatron_kl0.runtime.dist_setup", "megatron_kl0.training.runtime"),
-    ("megatron_kl0.runtime.trainer", "megatron_kl0.training.trainer"),
-    ("megatron_kl0.runtime.flex_rollout", "megatron_kl0.rollout.flex_rollout"),
-    ("megatron_kl0.runtime.online_grpo", "megatron_kl0.training.online_grpo"),
-    ("megatron_kl0.runtime.checkpoint", "megatron_kl0.training.checkpoint"),
-    ("megatron_kl0.runtime.prompts", "megatron_kl0.training.prompts"),
-)
-
-PURE_PYTHON_ALIAS_PAIRS: tuple[tuple[str, str], ...] = (
-    ("megatron_kl0.ops.causal_kda", "megatron_kl0.kernels.causal_kda"),
-    ("megatron_kl0.determinism.sparse_output", "megatron_kl0.training.sparse_output"),
-    ("megatron_kl0.runtime.dist_setup", "megatron_kl0.training.runtime"),
-    ("megatron_kl0.runtime.online_grpo", "megatron_kl0.training.online_grpo"),
-    ("megatron_kl0.runtime.checkpoint", "megatron_kl0.training.checkpoint"),
-    ("megatron_kl0.runtime.prompts", "megatron_kl0.training.prompts"),
-)
-
-LEGACY_SHIM_FILES: set[str] = {
-    legacy.removeprefix("megatron_kl0.").replace(".", "/") + ".py" for legacy, _ in LEGACY_ALIAS_PAIRS
-} | {
-    "ops/__init__.py",
-    "cache/__init__.py",
-    "runtime/__init__.py",
-}
 
 CLI_MODULES: set[str] = {
     "megatron_kl0.training.trainer",
@@ -135,9 +83,6 @@ ALLOWED_LAYER_DEPS: dict[str, set[str]] = {
         "cli",
     },
 }
-
-LEGACY_PACKAGES = {"ops", "cache", "runtime"}
-
 
 def _rel_path_to_module_name(rel_path: str) -> str:
     parts = rel_path.split("/")
@@ -244,15 +189,11 @@ class TestArchitectureBoundaries(unittest.TestCase):
         violations = []
         for path in sorted(SRC_ROOT.rglob("*.py")):
             rel = path.relative_to(SRC_ROOT).as_posix()
-            if rel in LEGACY_SHIM_FILES:
-                continue
             layer = _module_layer(rel)
             self.assertIn(layer, ALLOWED_LAYER_DEPS, f"Unregistered layer {layer!r} for {rel}")
             allowed = ALLOWED_LAYER_DEPS[layer]
             for target_layer, full_mod in _extract_megatron_kl0_imports(path):
-                if target_layer in LEGACY_PACKAGES:
-                    violations.append(f"{rel} imports legacy package {full_mod}")
-                elif target_layer not in allowed:
+                if target_layer not in allowed:
                     violations.append(f"{rel} (layer={layer}) illegally imports {full_mod} (layer={target_layer})")
         self.assertEqual(violations, [], "Layer dependency violations:\n" + "\n".join(violations))
 
@@ -285,63 +226,6 @@ class TestArchitectureBoundaries(unittest.TestCase):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
         ]
         self.assertEqual(top_defs, [], f"__init__.py should be a thin facade, found defs: {top_defs}")
-
-    def test_legacy_shims_are_pure_single_identity_aliases(self):
-        for legacy, canonical in LEGACY_ALIAS_PAIRS:
-            rel = legacy.removeprefix("megatron_kl0.").replace(".", "/") + ".py"
-            src = (SRC_ROOT / rel).read_text()
-            self.assertIn("sys.modules[__name__] = _target", src, f"{rel} missing single-identity sys.modules binding")
-            self.assertIn(canonical.rsplit(".", 1)[-1], src, f"{rel} does not reference {canonical}")
-
-
-class TestLegacySingleIdentity(unittest.TestCase):
-    def test_pure_python_legacy_aliases_share_exact_module_object(self):
-        for legacy_name, canonical_name in PURE_PYTHON_ALIAS_PAIRS:
-            legacy_mod = importlib.import_module(legacy_name)
-            canonical_mod = importlib.import_module(canonical_name)
-            self.assertIs(legacy_mod, canonical_mod, f"{legacy_name} is not identical to {canonical_name}")
-            self.assertIs(sys.modules[legacy_name], sys.modules[canonical_name])
-            # Mutating module state via one name must be immediately visible via the other.
-            marker = f"_test_identity_marker_{legacy_name.replace('.', '_')}"
-            setattr(legacy_mod, marker, 12345)
-            try:
-                self.assertEqual(getattr(canonical_mod, marker), 12345)
-            finally:
-                delattr(legacy_mod, marker)
-
-    def test_all_legacy_aliases_identity_when_runtime_deps_available(self):
-        try:
-            import torch  # noqa: F401
-            import triton  # noqa: F401
-            import tilelang  # noqa: F401
-            import slime_plugins  # noqa: F401
-        except ImportError:
-            self.skipTest("Requires GPU container deps (torch, triton, tilelang, slime_plugins)")
-
-        for legacy_name, canonical_name in LEGACY_ALIAS_PAIRS:
-            legacy_mod = importlib.import_module(legacy_name)
-            canonical_mod = importlib.import_module(canonical_name)
-            self.assertIs(legacy_mod, canonical_mod, f"{legacy_name} is not identical to {canonical_name}")
-            self.assertIs(sys.modules[legacy_name], sys.modules[canonical_name])
-
-    def test_legacy_runtime_trainer_main_entrypoint(self):
-        called = []
-        fake_trainer = types.ModuleType("megatron_kl0.training.trainer")
-        fake_trainer.main = lambda: called.append("main_called")
-
-        import megatron_kl0.training as train_pkg
-
-        saved_runtime_trainer = sys.modules.pop("megatron_kl0.runtime.trainer", None)
-        try:
-            with patch.dict(sys.modules, {"megatron_kl0.training.trainer": fake_trainer}):
-                with patch.object(train_pkg, "trainer", fake_trainer, create=True):
-                    runpy.run_module("megatron_kl0.runtime.trainer", run_name="__main__")
-        finally:
-            if saved_runtime_trainer is not None:
-                sys.modules["megatron_kl0.runtime.trainer"] = saved_runtime_trainer
-            else:
-                sys.modules.pop("megatron_kl0.runtime.trainer", None)
-        self.assertEqual(called, ["main_called"])
 
 
 class TestSharedExecutionPaths(unittest.TestCase):
@@ -410,7 +294,7 @@ class TestSharedExecutionPaths(unittest.TestCase):
         self.assertEqual(acc["checked_reps"], [0, 1])
 
     def test_rollout_backends_dispatch(self):
-        cfg = KL0Config.preset("p2")
+        cfg = KL0Config.preset("default")
         fake_ctx = RuntimeContext(
             rank=0,
             local_rank=0,

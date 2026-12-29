@@ -276,21 +276,23 @@ class TestE2EAndRuntimeHelpers(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_cases("0:4")
 
-        p2_cfg = KL0Config.preset("p2")
+        default_cfg = KL0Config.preset("default")
         compat_cfg = KL0Config.preset("compat")
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ROLLOUT_BACKEND", None)
-            os.environ.pop("E2E_MODE", None)
-            self.assertEqual(resolve_backend(p2_cfg), "piecewise_graph")
+            self.assertEqual(resolve_backend(default_cfg), "piecewise_graph")
             self.assertEqual(resolve_backend(compat_cfg), "seq")
 
         with patch.dict(os.environ, {"ROLLOUT_BACKEND": "piecewise_graph"}, clear=False):
             with self.assertRaises(ValueError):
                 resolve_backend(compat_cfg)
 
-        with patch.dict(os.environ, {"E2E_MODE": "kl0_seq"}, clear=False):
-            os.environ.pop("ROLLOUT_BACKEND", None)
-            self.assertEqual(resolve_backend(p2_cfg), "seq")
+        with patch.dict(os.environ, {"ROLLOUT_BACKEND": "seq"}, clear=False):
+            self.assertEqual(resolve_backend(default_cfg), "seq")
+
+        with patch.dict(os.environ, {"ROLLOUT_BACKEND": "kl0_seq"}, clear=False):
+            with self.assertRaises(ValueError):
+                resolve_backend(default_cfg)
 
     def test_build_prompt_pool_guards_and_sizing(self):
         from megatron_kl0.bench.e2e import build_prompt_pool
@@ -360,8 +362,8 @@ class TestE2EAndRuntimeHelpers(unittest.TestCase):
             self.assertEqual(res_compat["NVTE"], "0")
             self.assertIn("--deterministic-mode", res_compat["ARGS"])
 
-            # 2. P2_GRAPH=0 without ROLLOUT_BACKEND -> leaves ROLLOUT_BACKEND unset
-            res_eager = _run("eager", {"P2_GRAPH": "0"})
+            # 2. PIECEWISE_GRAPH=0 without ROLLOUT_BACKEND -> leaves ROLLOUT_BACKEND unset
+            res_eager = _run("eager", {"PIECEWISE_GRAPH": "0"})
             self.assertEqual(res_eager["ROLLOUT_BACKEND"], "<UNSET>")
             self.assertEqual(res_eager["DET_MODE"], "1")
             self.assertEqual(res_eager["LP_CHUNK"], "1")
@@ -826,9 +828,9 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                         self.assertEqual(model.attn_proj.forward, orig_attn_fwd)
                         self.assertEqual(model.mlp.forward, orig_mlp_fwd)
                         self.assertEqual(model.output_layer.forward, orig_out_fwd)
-                        self.assertFalse(hasattr(model.attn_proj, "_glm_kl0_raw_forward"))
-                        self.assertFalse(hasattr(model.mlp, "_glm_kl0_raw_forward"))
-                        self.assertFalse(hasattr(model.output_layer, "_glm_kl0_raw_forward"))
+                        self.assertFalse(hasattr(model.attn_proj, "_megatron_kl0_raw_forward"))
+                        self.assertFalse(hasattr(model.mlp, "_megatron_kl0_raw_forward"))
+                        self.assertFalse(hasattr(model.output_layer, "_megatron_kl0_raw_forward"))
                         self.assertEqual(model.router.gating, orig_router_gating)
                         self.assertIs(glm5_next_mod.mhc_pre, orig_mhc_pre)
                         self.assertIs(glm5_next_mod.mhc_post, orig_mhc_post)
@@ -836,23 +838,23 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                         self.assertIs(slime_model.get_batch, orig_get_batch)
                         self.assertFalse(resp_lp_state["installed"])
 
-                    # 1. Install P2 -> populate graph cache -> uninstall
-                    r_p2_1 = install_kl0(model, KL0Config.preset("p2"), kda_cache_dir=kda_dir)
-                    self.assertEqual(r_p2_1["tiled_mhc"], "triton_fast_mhc")
+                    # 1. Install default -> populate graph cache -> uninstall
+                    r_def_1 = install_kl0(model, KL0Config.preset("default"), kda_cache_dir=kda_dir)
+                    self.assertEqual(r_def_1["tiled_mhc"], "triton_fast_mhc")
                     self.assertTrue(fla_at_state["installed"])
-                    self.assertIn("fla_autotune", r_p2_1)
-                    self.assertEqual(r_p2_1["stable_dsa_index"], "triton_fast_dsa")
-                    self.assertTrue(r_p2_1["moe_pad"]["fast_eval"])
+                    self.assertIn("fla_autotune", r_def_1)
+                    self.assertEqual(r_def_1["stable_dsa_index"], "triton_fast_dsa")
+                    self.assertTrue(r_def_1["moe_pad"]["fast_eval"])
                     self.assertEqual(idx_mod.get_active_tile(), 128)
                     self.assertIsNot(_FakePooledIndexer.forward, orig_indexer_fwd)
-                    self.assertTrue(hasattr(model.attn_proj, "_glm_kl0_raw_forward"))
+                    self.assertTrue(hasattr(model.attn_proj, "_megatron_kl0_raw_forward"))
                     graph_dec_mod._GRAPH_DECODER_CACHE[(id(model), 4, 128, 4096, True)] = types.SimpleNamespace(
                         model=model
                     )
                     graph_dec_mod._GRAPH_DECODER_CACHE[(id(other_model), 4, 128, 4096, True)] = types.SimpleNamespace(
                         model=other_model
                     )
-                    r_p2_1.uninstall()
+                    r_def_1.uninstall()
                     _assert_clean()
                     self.assertNotIn((id(model), 4, 128, 4096, True), graph_dec_mod._GRAPH_DECODER_CACHE)
                     self.assertIn((id(other_model), 4, 128, 4096, True), graph_dec_mod._GRAPH_DECODER_CACHE)
@@ -867,13 +869,13 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                     r_compat.uninstall()
                     _assert_clean()
 
-                    # 3. Re-install P2 in same process -> uninstall
-                    r_p2_2 = install_kl0(model, KL0Config.preset("p2"), kda_cache_dir=kda_dir)
-                    self.assertEqual(r_p2_2["tiled_mhc"], "triton_fast_mhc")
-                    self.assertEqual(r_p2_2["stable_dsa_index"], "triton_fast_dsa")
+                    # 3. Re-install default in same process -> uninstall
+                    r_def_2 = install_kl0(model, KL0Config.preset("default"), kda_cache_dir=kda_dir)
+                    self.assertEqual(r_def_2["tiled_mhc"], "triton_fast_mhc")
+                    self.assertEqual(r_def_2["stable_dsa_index"], "triton_fast_dsa")
                     self.assertTrue(resp_lp_state["triton"])
                     self.assertEqual(idx_mod.get_active_tile(), 128)
-                    r_p2_2.uninstall()
+                    r_def_2.uninstall()
                     _assert_clean()
                 finally:
                     for name, prev in saved_real.items():

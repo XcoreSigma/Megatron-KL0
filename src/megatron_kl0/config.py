@@ -23,16 +23,9 @@ _flag = parse_bool_env
 VALID_ROLLOUT_BACKENDS = ("seq", "batched_eager", "piecewise_graph", "native_train")
 
 
-def normalize_rollout_backend(raw: str, *, piecewise_graph_decode: bool = True) -> str:
-    """Normalize backend names and legacy aliases consistently across config and E2E."""
-    key = raw.strip().lower()
-    aliases = {
-        "kl0_batched": "piecewise_graph" if piecewise_graph_decode else "batched_eager",
-        "kl0_seq": "seq",
-        "graph": "piecewise_graph",
-        "eager": "batched_eager",
-    }
-    return aliases.get(key, key)
+def normalize_rollout_backend(raw: str) -> str:
+    """Normalize a rollout backend name."""
+    return raw.strip().lower()
 
 
 @dataclass(frozen=True)
@@ -65,12 +58,12 @@ class KL0Config:
     rollout_moe_pad: str = "active"
     moe_capacity_rows: int = 2048
 
-    # Training-side KL0 accelerators (P0 / P1 / Triton det_logprob).
+    # Training-side KL0 accelerators (response-only logprob, sparse output layer, Triton det_logprob).
     response_only_logprob: bool = True
     sparse_output_layer: bool = True
     triton_det_logprob: bool = True
 
-    # P2 Rollout Decode Accelerators (Triton mHC / Triton DSA / Fast MoE Eval / Piecewise CUDA Graph).
+    # Rollout decode accelerators (Triton mHC / Triton DSA / Fast MoE Eval / Piecewise CUDA Graph).
     fast_mhc: bool = True
     fast_dsa: bool = True
     fast_moe_pad: bool = True
@@ -114,7 +107,7 @@ class KL0Config:
     def preset(cls, name: str) -> "KL0Config":
         """Build a named configuration preset.
 
-        - ``"p2"`` (default): Fastest strict KL0 configuration (Triton mHC/DSA/logprob,
+        - ``"default"``: Fastest strict KL0 configuration (Triton mHC/DSA/logprob,
           fast MoE eval padding, piecewise CUDA-graph batched decode).
         - ``"compat"``: Designed to match the historical ``train-rows/floor`` operator
           stack (PyTorch mHC tiles, ``sparse_order``, ``fixed_moe``, chunked logprob,
@@ -123,9 +116,9 @@ class KL0Config:
           historical ``train-rows/floor`` has not been re-run.
         """
         key = name.strip().lower()
-        if key in ("p2", "kl0_p2", "default"):
+        if key == "default":
             return cls().validate()
-        if key in ("compat", "kl0_compat", "legacy"):
+        if key == "compat":
             return cls(
                 triton_det_logprob=False,
                 fast_mhc=False,
@@ -135,28 +128,23 @@ class KL0Config:
                 moe_mask_dummy=False,
                 rollout_backend="seq",
             ).validate()
-        raise ValueError(f"Unsupported KL0 preset: {name!r} (expected 'p2' or 'compat')")
+        raise ValueError(f"Unsupported KL0 preset: {name!r} (expected 'default' or 'compat')")
 
     @classmethod
     def from_env(cls) -> "KL0Config":
-        base = cls.preset(os.getenv("KL0_PRESET", "p2"))
-        p2_opt = parse_bool_env("P2_OPT", base.fast_mhc)
-        fast_mhc = parse_bool_env("FAST_MHC", p2_opt)
-        fast_dsa = parse_bool_env("FAST_DSA", p2_opt)
-        piecewise_graph = parse_bool_env("P2_GRAPH", base.piecewise_graph_decode)
+        base = cls.preset(os.getenv("KL0_PRESET", "default"))
+        fast_mhc = parse_bool_env("FAST_MHC", base.fast_mhc)
+        fast_dsa = parse_bool_env("FAST_DSA", base.fast_dsa)
+        piecewise_graph = parse_bool_env("PIECEWISE_GRAPH", base.piecewise_graph_decode)
         raw_backend = os.getenv("ROLLOUT_BACKEND", "").strip()
         default_backend = base.rollout_backend
         if not raw_backend and not piecewise_graph and default_backend == "piecewise_graph":
             default_backend = "batched_eager"
-        rollout_backend = (
-            normalize_rollout_backend(raw_backend, piecewise_graph_decode=piecewise_graph)
-            if raw_backend
-            else default_backend
-        )
+        rollout_backend = normalize_rollout_backend(raw_backend) if raw_backend else default_backend
         raw_mem = os.getenv("MEM_FRACTION", "").strip()
         mem_fraction = float(raw_mem) if raw_mem else base.mem_fraction
         return cls(
-            dsa_backward=os.getenv("DSA_BACKEND", os.getenv("MODE", base.dsa_backward)),
+            dsa_backward=os.getenv("DSA_BACKEND", base.dsa_backward),
             persistent_ctas=int(os.getenv("PERSISTENT_CTAS", str(base.persistent_ctas))),
             persistent_threads=int(os.getenv("PERSISTENT_THREADS", str(base.persistent_threads))),
             persistent_workspace_mib=int(os.getenv("PERSISTENT_WORKSPACE_MIB", str(base.persistent_workspace_mib))),

@@ -12,15 +12,12 @@ from megatron_kl0.patch_registry import InstallReport, PatchRegistry
 
 
 def _clear_graph_decoder_cache_if_loaded(model) -> None:
-    seen_fns: set[int] = set()
-    for mod_name in ("megatron_kl0.rollout.graph_decode", "megatron_kl0.cache.graph_decode"):
-        gd_mod = sys.modules.get(mod_name)
-        if gd_mod is None:
-            continue
-        clear_fn = getattr(gd_mod, "clear_graph_decoder_cache", None)
-        if callable(clear_fn) and id(clear_fn) not in seen_fns:
-            seen_fns.add(id(clear_fn))
-            clear_fn(model)
+    gd_mod = sys.modules.get("megatron_kl0.rollout.graph_decode")
+    if gd_mod is None:
+        return
+    clear_fn = getattr(gd_mod, "clear_graph_decoder_cache", None)
+    if callable(clear_fn):
+        clear_fn(model)
 
 
 def install_dsa_backward(

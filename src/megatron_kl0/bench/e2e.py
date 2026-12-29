@@ -1,9 +1,9 @@
-"""Public end-to-end Megatron KL0 rollout + training benchmark and strict-KL0 verifier.
+"""Public end-to-end Megatron-KL0 rollout + training benchmark and strict-KL0 verifier.
 
 Supports four execution backends via ``ROLLOUT_BACKEND`` (or ``KL0Config.rollout_backend``):
-  - ``piecewise_graph`` (default, P2-b): piecewise CUDA-graph batched decode + batched V2 cache
-  - ``batched_eager`` (P2-a / batched): eager batched dual-cache decode (``BatchedDualRolloutV2``
-    when P2 Triton ops are enabled, otherwise legacy ``BatchedDualRollout``)
+  - ``piecewise_graph`` (default): piecewise CUDA-graph batched decode + batched V2 cache
+  - ``batched_eager``: eager batched dual-cache decode (``BatchedDualRolloutV2``
+    when Triton mHC/DSA kernels are enabled, otherwise ``BatchedDualRollout``)
   - ``seq``: single-sequence dual-cache rollout (``CompactDSA`` + ``KdaRollout``)
   - ``native_train``: Megatron training-only baseline without KL0 rollout patches
 
@@ -56,13 +56,13 @@ def parse_cases(spec: str) -> list[tuple[int, int]]:
 
 
 def resolve_backend(cfg: KL0Config) -> str:
-    """Resolve active E2E backend from ``ROLLOUT_BACKEND`` / ``E2E_MODE`` / ``KL0Config``."""
-    raw = (os.getenv("ROLLOUT_BACKEND") or os.getenv("E2E_MODE") or cfg.rollout_backend).strip()
-    backend = normalize_rollout_backend(raw, piecewise_graph_decode=cfg.piecewise_graph_decode)
+    """Resolve active E2E backend from ``ROLLOUT_BACKEND`` or ``KL0Config``."""
+    raw = (os.getenv("ROLLOUT_BACKEND") or cfg.rollout_backend).strip()
+    backend = normalize_rollout_backend(raw)
     if backend not in VALID_E2E_BACKENDS:
         raise ValueError(f"Unsupported E2E backend {raw!r}; expected one of {VALID_E2E_BACKENDS}")
     if backend == "piecewise_graph" and not (cfg.fast_mhc and cfg.fast_dsa):
-        raise ValueError("rollout_backend='piecewise_graph' requires fast_mhc=True and fast_dsa=True (P2 preset)")
+        raise ValueError("rollout_backend='piecewise_graph' requires fast_mhc=True and fast_dsa=True")
     return backend
 
 
@@ -231,7 +231,7 @@ def main():
             results.append(rec)
             if rank == 0:
                 print(
-                    f"GLM_KL0_E2E backend={backend} R={resp_len:4d} B={b_global:3d} "
+                    f"MEGATRON_KL0_E2E backend={backend} R={resp_len:4d} B={b_global:3d} "
                     f"roll={r_med:8.1f}ms (pre={rec['prefill_ms_med']:6.1f} dec={rec['decode_ms_med']:7.1f}) "
                     f"train={t_med:8.1f}ms e2e={e2e_med:8.1f}ms "
                     f"roll_tps={rec['rollout_tok_per_s']:7.1f} e2e_tps={rec['e2e_tok_per_s']:7.1f} "
@@ -242,7 +242,7 @@ def main():
     if rank == 0:
         summary = dict(
             backend=backend,
-            preset=os.getenv("KL0_PRESET", "p2"),
+            preset=os.getenv("KL0_PRESET", "default"),
             config=asdict(cfg),
             installed_patches=installed_info,
             cases=cases,
@@ -250,7 +250,7 @@ def main():
             results=results,
         )
         (ctx.run_dir / f"{backend}_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True))
-        print("GLM_KL0_E2E_DONE", backend, flush=True)
+        print("MEGATRON_KL0_E2E_DONE", backend, flush=True)
 
     dist.barrier()
     dist.destroy_process_group()

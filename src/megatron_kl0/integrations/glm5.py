@@ -70,9 +70,9 @@ def rebind_sparse_mla_bwd(
     """
     mod = sparse_mla_module if sparse_mla_module is not None else get_sparse_mla_module()
     existing_bwd = getattr(mod, "sparse_mla_bwd", None)
-    unwrap = getattr(existing_bwd, "_glm_kl0_unwrap", None)
+    unwrap = getattr(existing_bwd, "_megatron_kl0_unwrap", None)
     orig_kernel = unwrap() if callable(unwrap) else existing_bwd
-    rebind = getattr(existing_bwd, "_glm_kl0_rebind", None)
+    rebind = getattr(existing_bwd, "_megatron_kl0_rebind", None)
     if callable(rebind):
         rebind(new_kernel)
     else:
@@ -80,7 +80,7 @@ def rebind_sparse_mla_bwd(
 
     def _restore() -> None:
         cur = getattr(mod, "sparse_mla_bwd", None)
-        cur_rebind = getattr(cur, "_glm_kl0_rebind", None)
+        cur_rebind = getattr(cur, "_megatron_kl0_rebind", None)
         if callable(cur_rebind):
             cur_rebind(orig_kernel)
         else:
@@ -97,7 +97,7 @@ def attach_dsa_bwd_observer(ctx: Any, *, sparse_mla_module: Any = None):
     """
     mod = sparse_mla_module if sparse_mla_module is not None else get_sparse_mla_module()
     current = mod.sparse_mla_bwd
-    unwrap = getattr(current, "_glm_kl0_unwrap", None)
+    unwrap = getattr(current, "_megatron_kl0_unwrap", None)
     if callable(unwrap):
         current = unwrap()
 
@@ -111,9 +111,9 @@ def attach_dsa_bwd_observer(ctx: Any, *, sparse_mla_module: Any = None):
         ctx.dsa_bwd_kernel = new_kernel
         return _observe
 
-    _observe._glm_kl0_observer_ctx = ctx
-    _observe._glm_kl0_rebind = _rebind
-    _observe._glm_kl0_unwrap = lambda: ctx.dsa_bwd_kernel
+    _observe._megatron_kl0_observer_ctx = ctx
+    _observe._megatron_kl0_rebind = _rebind
+    _observe._megatron_kl0_unwrap = lambda: ctx.dsa_bwd_kernel
 
     mod.sparse_mla_bwd = _observe
     print("KERNEL", ctx.rank, current.__module__, getattr(current, "__name__", repr(current)), flush=True)

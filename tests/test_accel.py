@@ -15,7 +15,7 @@ try:
 except ImportError:
     triton = None
 
-from megatron_kl0.determinism import sparse_output
+from megatron_kl0.training import sparse_output
 
 
 class TestSparseLayout(unittest.TestCase):
@@ -45,7 +45,7 @@ class TestSparseLayout(unittest.TestCase):
 
     @unittest.skipUnless(torch is not None, "requires torch")
     def test_extract_rows_matches_dense(self):
-        from megatron_kl0.determinism import resp_logprob
+        from megatron_kl0.training import resp_logprob
 
         full = torch.arange(1024 * 8, dtype=torch.float32).view(1024, 8)
         layout = sparse_output.compute_layout([256, 512], [16, 32], tile=128)
@@ -58,7 +58,7 @@ class TestSparseLayout(unittest.TestCase):
         "requires CUDA + Triton",
     )
     def test_det_logprob_batch_invariance_and_grad(self):
-        from megatron_kl0.determinism import det_logprob
+        from megatron_kl0.kernels import det_logprob
 
         torch.manual_seed(0)
         V = 154880

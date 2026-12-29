@@ -6,8 +6,8 @@ Run inside a GPU container with PyTorch, Triton, TileLang, and slime_plugins:
 import hashlib
 import torch
 
-from megatron_kl0.ops.blocked_dsa import blocked
-from megatron_kl0.ops.persistent_dsa import persistent
+from megatron_kl0.kernels.blocked_dsa import blocked
+from megatron_kl0.kernels.persistent_dsa import persistent
 
 
 def _digest(tensors) -> str:

@@ -9,13 +9,13 @@
 
 ## 1. 核心优化项
 
-1. **P0（[resp_logprob.py](../../src/megatron_kl0/determinism/resp_logprob.py)）**：
+1. **P0（[resp_logprob.py](../../src/megatron_kl0/training/resp_logprob.py)）**：
    - 将 `slime.backends.megatron_utils.loss.get_log_probs_and_entropy` 替换为**仅计算 active response rows**，跳过 prompt 与 padding 行（2K+16 场景下将 logprob 计算行数从 ~2,176 降到 16）。
    - 对 `slime.utils.ppo_utils._maybe_all_reduce` 在 `TP=1` 下跳过无意义 `dist.all_reduce` host-dispatch 开销。
-2. **P1（[sparse_output.py](../../src/megatron_kl0/determinism/sparse_output.py)）**：
+2. **P1（[sparse_output.py](../../src/megatron_kl0/training/sparse_output.py)）**：
    - Hook `sm.get_batch` 与 `output_layer.forward`，在训练前向/反向中只执行覆盖 response logit 行 `[offset + total_len - resp_len - 1, offset + total_len - 1)` 的 128-row active tiles；对 2K+16 跳过 **91.4%（1,024 / 1,120）** tiles，对 2K+512 跳过 **77.4%（1,040 / 1,344）** tiles。
    - Eval / `CP>1` 自动透明退化为 dense 128-row tiling，无侵入修改上游代码。
-3. **P0+ Triton `det_logprob`（[det_logprob.py](../../src/megatron_kl0/determinism/det_logprob.py)）**：
+3. **P0+ Triton `det_logprob`（[det_logprob.py](../../src/megatron_kl0/kernels/det_logprob.py)）**：
    - Batch-size-invariant 逐行固定 `BLOCK_V=4096` 归约树 Triton 前/反向核函数（1 次 launch 完成任意行数 `N`），消除 `LP_CHUNK=1` 在长回复（`R=512`）下的 `O(R)` Python/CUDA launch 开销，同时保持 `N=1`（采样）与 `N=512`（训练）逐比特一致。
 4. **长回复 KL0 尾差根因修复 `INDEXER_TILES`（[indexer_tiles.py](../../src/megatron_kl0/determinism/indexer_tiles.py)）**：
    - 发现 `PooledIndexer.forward` 与 `dsa_cache.project` 直接调用 `F.linear(x.float(), self.weights_proj.weight.float())` 与 `F.linear(x, index_kpool_compress_gate)`，绕过了 `tiled.install(model, "attn")` 对 `nn.Linear.forward` 的 128-row 分块。

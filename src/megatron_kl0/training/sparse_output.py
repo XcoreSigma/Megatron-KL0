@@ -115,10 +115,10 @@ def uninstall(model, *, unhook_get_batch: bool = True) -> int:
         for name, mod in model.named_modules():
             if not name.endswith(".output_layer"):
                 continue
-            raw_fn = getattr(mod, "_glm_kl0_raw_forward", None)
+            raw_fn = getattr(mod, "_megatron_kl0_raw_forward", None)
             if raw_fn is not None:
                 mod.forward = raw_fn
-                delattr(mod, "_glm_kl0_raw_forward")
+                delattr(mod, "_megatron_kl0_raw_forward")
                 restored += 1
 
     clear_state()
@@ -141,7 +141,7 @@ def install(model, *, tile: int = 128, hook_get_batch: bool = True):
     for mod in output_layers:
         # Recover raw unwrapped forward if tiled.split_forward was installed first.
         raw_forward = get_raw_forward(mod)
-        mod._glm_kl0_raw_forward = raw_forward
+        mod._megatron_kl0_raw_forward = raw_forward
 
         def _make_forward(module, raw_fn):
             def sparse_tiled(x, *args, **kwargs):
