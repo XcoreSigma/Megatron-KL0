@@ -10,58 +10,58 @@ import types
 import unittest
 from unittest.mock import patch
 
-from glm_kl0.audit.kl0 import TrainingAuditObserver, merge_kl0_rep_stats
-from glm_kl0.config import KL0Config
-from glm_kl0.installer import install_dsa_backward
-from glm_kl0.integrations.megatron import RuntimeContext, attach_dsa_bwd_observer
-from glm_kl0.rollout.backends import RolloutResult, run_rollout
+from megatron_kl0.audit.kl0 import TrainingAuditObserver, merge_kl0_rep_stats
+from megatron_kl0.config import KL0Config
+from megatron_kl0.installer import install_dsa_backward
+from megatron_kl0.integrations.megatron import RuntimeContext, attach_dsa_bwd_observer
+from megatron_kl0.rollout.backends import RolloutResult, run_rollout
 
-SRC_ROOT = Path(__file__).resolve().parent.parent / "src" / "glm_kl0"
+SRC_ROOT = Path(__file__).resolve().parent.parent / "src" / "megatron_kl0"
 
 # Canonical legacy-to-new single-identity module alias map.
 LEGACY_ALIAS_PAIRS: tuple[tuple[str, str], ...] = (
     # ops -> kernels
-    ("glm_kl0.ops.persistent_bwd", "glm_kl0.kernels.persistent_bwd"),
-    ("glm_kl0.ops.persistent_dsa", "glm_kl0.kernels.persistent_dsa"),
-    ("glm_kl0.ops.private_bwd", "glm_kl0.kernels.private_bwd"),
-    ("glm_kl0.ops.blocked_dsa", "glm_kl0.kernels.blocked_dsa"),
-    ("glm_kl0.ops.causal_kda", "glm_kl0.kernels.causal_kda"),
-    ("glm_kl0.ops.fast_dsa", "glm_kl0.kernels.fast_dsa"),
-    ("glm_kl0.ops.sparse_order", "glm_kl0.kernels.sparse_order"),
+    ("megatron_kl0.ops.persistent_bwd", "megatron_kl0.kernels.persistent_bwd"),
+    ("megatron_kl0.ops.persistent_dsa", "megatron_kl0.kernels.persistent_dsa"),
+    ("megatron_kl0.ops.private_bwd", "megatron_kl0.kernels.private_bwd"),
+    ("megatron_kl0.ops.blocked_dsa", "megatron_kl0.kernels.blocked_dsa"),
+    ("megatron_kl0.ops.causal_kda", "megatron_kl0.kernels.causal_kda"),
+    ("megatron_kl0.ops.fast_dsa", "megatron_kl0.kernels.fast_dsa"),
+    ("megatron_kl0.ops.sparse_order", "megatron_kl0.kernels.sparse_order"),
     # determinism moved modules -> kernels / training
-    ("glm_kl0.determinism.fast_mhc", "glm_kl0.kernels.fast_mhc"),
-    ("glm_kl0.determinism.det_logprob", "glm_kl0.kernels.det_logprob"),
-    ("glm_kl0.determinism.resp_logprob", "glm_kl0.training.resp_logprob"),
-    ("glm_kl0.determinism.sparse_output", "glm_kl0.training.sparse_output"),
+    ("megatron_kl0.determinism.fast_mhc", "megatron_kl0.kernels.fast_mhc"),
+    ("megatron_kl0.determinism.det_logprob", "megatron_kl0.kernels.det_logprob"),
+    ("megatron_kl0.determinism.resp_logprob", "megatron_kl0.training.resp_logprob"),
+    ("megatron_kl0.determinism.sparse_output", "megatron_kl0.training.sparse_output"),
     # cache -> rollout / rollout.cache
-    ("glm_kl0.cache.dsa_cache", "glm_kl0.rollout.cache.dsa_cache"),
-    ("glm_kl0.cache.dsa_pools", "glm_kl0.rollout.cache.dsa_pools"),
-    ("glm_kl0.cache.compact_dsa", "glm_kl0.rollout.cache.compact_dsa"),
-    ("glm_kl0.cache.kda_cache", "glm_kl0.rollout.cache.kda_cache"),
-    ("glm_kl0.cache.batched_cache", "glm_kl0.rollout.cache.batched_cache"),
-    ("glm_kl0.cache.batched_cache_v2", "glm_kl0.rollout.cache.batched_cache_v2"),
-    ("glm_kl0.cache.graph_decode", "glm_kl0.rollout.graph_decode"),
-    ("glm_kl0.cache.sampling", "glm_kl0.rollout.sampling"),
+    ("megatron_kl0.cache.dsa_cache", "megatron_kl0.rollout.cache.dsa_cache"),
+    ("megatron_kl0.cache.dsa_pools", "megatron_kl0.rollout.cache.dsa_pools"),
+    ("megatron_kl0.cache.compact_dsa", "megatron_kl0.rollout.cache.compact_dsa"),
+    ("megatron_kl0.cache.kda_cache", "megatron_kl0.rollout.cache.kda_cache"),
+    ("megatron_kl0.cache.batched_cache", "megatron_kl0.rollout.cache.batched_cache"),
+    ("megatron_kl0.cache.batched_cache_v2", "megatron_kl0.rollout.cache.batched_cache_v2"),
+    ("megatron_kl0.cache.graph_decode", "megatron_kl0.rollout.graph_decode"),
+    ("megatron_kl0.cache.sampling", "megatron_kl0.rollout.sampling"),
     # runtime -> training / rollout
-    ("glm_kl0.runtime.dist_setup", "glm_kl0.training.runtime"),
-    ("glm_kl0.runtime.trainer", "glm_kl0.training.trainer"),
-    ("glm_kl0.runtime.flex_rollout", "glm_kl0.rollout.flex_rollout"),
-    ("glm_kl0.runtime.online_grpo", "glm_kl0.training.online_grpo"),
-    ("glm_kl0.runtime.checkpoint", "glm_kl0.training.checkpoint"),
-    ("glm_kl0.runtime.prompts", "glm_kl0.training.prompts"),
+    ("megatron_kl0.runtime.dist_setup", "megatron_kl0.training.runtime"),
+    ("megatron_kl0.runtime.trainer", "megatron_kl0.training.trainer"),
+    ("megatron_kl0.runtime.flex_rollout", "megatron_kl0.rollout.flex_rollout"),
+    ("megatron_kl0.runtime.online_grpo", "megatron_kl0.training.online_grpo"),
+    ("megatron_kl0.runtime.checkpoint", "megatron_kl0.training.checkpoint"),
+    ("megatron_kl0.runtime.prompts", "megatron_kl0.training.prompts"),
 )
 
 PURE_PYTHON_ALIAS_PAIRS: tuple[tuple[str, str], ...] = (
-    ("glm_kl0.ops.causal_kda", "glm_kl0.kernels.causal_kda"),
-    ("glm_kl0.determinism.sparse_output", "glm_kl0.training.sparse_output"),
-    ("glm_kl0.runtime.dist_setup", "glm_kl0.training.runtime"),
-    ("glm_kl0.runtime.online_grpo", "glm_kl0.training.online_grpo"),
-    ("glm_kl0.runtime.checkpoint", "glm_kl0.training.checkpoint"),
-    ("glm_kl0.runtime.prompts", "glm_kl0.training.prompts"),
+    ("megatron_kl0.ops.causal_kda", "megatron_kl0.kernels.causal_kda"),
+    ("megatron_kl0.determinism.sparse_output", "megatron_kl0.training.sparse_output"),
+    ("megatron_kl0.runtime.dist_setup", "megatron_kl0.training.runtime"),
+    ("megatron_kl0.runtime.online_grpo", "megatron_kl0.training.online_grpo"),
+    ("megatron_kl0.runtime.checkpoint", "megatron_kl0.training.checkpoint"),
+    ("megatron_kl0.runtime.prompts", "megatron_kl0.training.prompts"),
 )
 
 LEGACY_SHIM_FILES: set[str] = {
-    legacy.removeprefix("glm_kl0.").replace(".", "/") + ".py" for legacy, _ in LEGACY_ALIAS_PAIRS
+    legacy.removeprefix("megatron_kl0.").replace(".", "/") + ".py" for legacy, _ in LEGACY_ALIAS_PAIRS
 } | {
     "ops/__init__.py",
     "cache/__init__.py",
@@ -69,8 +69,8 @@ LEGACY_SHIM_FILES: set[str] = {
 }
 
 CLI_MODULES: set[str] = {
-    "glm_kl0.training.trainer",
-    "glm_kl0.bench.e2e",
+    "megatron_kl0.training.trainer",
+    "megatron_kl0.bench.e2e",
 }
 
 LAYER_RANK: dict[str, int] = {
@@ -145,15 +145,15 @@ def _rel_path_to_module_name(rel_path: str) -> str:
         parts = parts[:-1]
     else:
         parts[-1] = parts[-1].removesuffix(".py")
-    return ".".join(["glm_kl0", *parts]) if parts else "glm_kl0"
+    return ".".join(["megatron_kl0", *parts]) if parts else "megatron_kl0"
 
 
 def _module_name_to_layer(full_mod: str) -> str:
     if full_mod in CLI_MODULES:
         return "cli"
-    if full_mod == "glm_kl0":
+    if full_mod == "megatron_kl0":
         return "__init__"
-    if full_mod.startswith("glm_kl0."):
+    if full_mod.startswith("megatron_kl0."):
         return full_mod.split(".")[1]
     return full_mod
 
@@ -163,14 +163,14 @@ def _module_layer(rel_path: str) -> str:
 
 
 def _resolve_relative_base(rel_path: str, level: int, module: str | None) -> str:
-    """Resolve a Python relative import (``level >= 1``) inside ``src/glm_kl0`` to a full module name."""
+    """Resolve a Python relative import (``level >= 1``) inside ``src/megatron_kl0`` to a full module name."""
     parts = rel_path.split("/")
     is_pkg_init = parts[-1] == "__init__.py"
-    pkg_parts = ["glm_kl0", *parts[:-1]]
+    pkg_parts = ["megatron_kl0", *parts[:-1]]
     # For ``from . import x`` (level=1), stay in pkg_parts; for level=2, go up 1 package, etc.
     up = level - 1
     if up > len(pkg_parts) - 1:
-        raise ValueError(f"Relative import escapes glm_kl0 package in {rel_path}: level={level}")
+        raise ValueError(f"Relative import escapes megatron_kl0 package in {rel_path}: level={level}")
     base_parts = pkg_parts[: len(pkg_parts) - up]
     if module:
         base_parts = [*base_parts, *module.split(".")]
@@ -179,14 +179,14 @@ def _resolve_relative_base(rel_path: str, level: int, module: str | None) -> str
     return ".".join(base_parts)
 
 
-def _extract_glm_kl0_imports_from_source(source: str, rel_path: str) -> list[tuple[str, str]]:
-    """Return list of (target_layer, full_module_path) imported from glm_kl0.*, including relative imports."""
+def _extract_megatron_kl0_imports_from_source(source: str, rel_path: str) -> list[tuple[str, str]]:
+    """Return list of (target_layer, full_module_path) imported from megatron_kl0.*, including relative imports."""
     tree = ast.parse(source, filename=rel_path)
     found: list[tuple[str, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "glm_kl0" or alias.name.startswith("glm_kl0."):
+                if alias.name == "megatron_kl0" or alias.name.startswith("megatron_kl0."):
                     found.append((_module_name_to_layer(alias.name), alias.name))
         elif isinstance(node, ast.ImportFrom):
             if node.level and node.level > 0:
@@ -204,11 +204,11 @@ def _extract_glm_kl0_imports_from_source(source: str, rel_path: str) -> list[tup
                         full = f"{base}.{alias.name}" if alias.name != "*" else base
                         found.append((_module_name_to_layer(full), full))
             elif node.module:
-                if node.module == "glm_kl0":
+                if node.module == "megatron_kl0":
                     for alias in node.names:
-                        full = f"glm_kl0.{alias.name}"
+                        full = f"megatron_kl0.{alias.name}"
                         found.append((_module_name_to_layer(full), full))
-                elif node.module.startswith("glm_kl0."):
+                elif node.module.startswith("megatron_kl0."):
                     for alias in node.names:
                         candidate = f"{node.module}.{alias.name}"
                         if candidate in CLI_MODULES:
@@ -218,9 +218,9 @@ def _extract_glm_kl0_imports_from_source(source: str, rel_path: str) -> list[tup
     return found
 
 
-def _extract_glm_kl0_imports(path: Path) -> list[tuple[str, str]]:
+def _extract_megatron_kl0_imports(path: Path) -> list[tuple[str, str]]:
     rel = path.relative_to(SRC_ROOT).as_posix()
-    return _extract_glm_kl0_imports_from_source(path.read_text(), rel)
+    return _extract_megatron_kl0_imports_from_source(path.read_text(), rel)
 
 
 class TestArchitectureBoundaries(unittest.TestCase):
@@ -249,7 +249,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             layer = _module_layer(rel)
             self.assertIn(layer, ALLOWED_LAYER_DEPS, f"Unregistered layer {layer!r} for {rel}")
             allowed = ALLOWED_LAYER_DEPS[layer]
-            for target_layer, full_mod in _extract_glm_kl0_imports(path):
+            for target_layer, full_mod in _extract_megatron_kl0_imports(path):
                 if target_layer in LEGACY_PACKAGES:
                     violations.append(f"{rel} imports legacy package {full_mod}")
                 elif target_layer not in allowed:
@@ -264,15 +264,15 @@ class TestArchitectureBoundaries(unittest.TestCase):
             "from ..bench.timing import run_profile\n"
             "from ..bench import e2e\n"
         )
-        extracted = _extract_glm_kl0_imports_from_source(sample, "training/prompts.py")
+        extracted = _extract_megatron_kl0_imports_from_source(sample, "training/prompts.py")
         self.assertEqual(
             extracted,
             [
-                ("cli", "glm_kl0.training.trainer"),
-                ("training", "glm_kl0.training.step"),
-                ("installer", "glm_kl0.installer"),
-                ("bench", "glm_kl0.bench.timing"),
-                ("cli", "glm_kl0.bench.e2e"),
+                ("cli", "megatron_kl0.training.trainer"),
+                ("training", "megatron_kl0.training.step"),
+                ("installer", "megatron_kl0.installer"),
+                ("bench", "megatron_kl0.bench.timing"),
+                ("cli", "megatron_kl0.bench.e2e"),
             ],
         )
 
@@ -288,7 +288,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
 
     def test_legacy_shims_are_pure_single_identity_aliases(self):
         for legacy, canonical in LEGACY_ALIAS_PAIRS:
-            rel = legacy.removeprefix("glm_kl0.").replace(".", "/") + ".py"
+            rel = legacy.removeprefix("megatron_kl0.").replace(".", "/") + ".py"
             src = (SRC_ROOT / rel).read_text()
             self.assertIn("sys.modules[__name__] = _target", src, f"{rel} missing single-identity sys.modules binding")
             self.assertIn(canonical.rsplit(".", 1)[-1], src, f"{rel} does not reference {canonical}")
@@ -326,21 +326,21 @@ class TestLegacySingleIdentity(unittest.TestCase):
 
     def test_legacy_runtime_trainer_main_entrypoint(self):
         called = []
-        fake_trainer = types.ModuleType("glm_kl0.training.trainer")
+        fake_trainer = types.ModuleType("megatron_kl0.training.trainer")
         fake_trainer.main = lambda: called.append("main_called")
 
-        import glm_kl0.training as train_pkg
+        import megatron_kl0.training as train_pkg
 
-        saved_runtime_trainer = sys.modules.pop("glm_kl0.runtime.trainer", None)
+        saved_runtime_trainer = sys.modules.pop("megatron_kl0.runtime.trainer", None)
         try:
-            with patch.dict(sys.modules, {"glm_kl0.training.trainer": fake_trainer}):
+            with patch.dict(sys.modules, {"megatron_kl0.training.trainer": fake_trainer}):
                 with patch.object(train_pkg, "trainer", fake_trainer, create=True):
-                    runpy.run_module("glm_kl0.runtime.trainer", run_name="__main__")
+                    runpy.run_module("megatron_kl0.runtime.trainer", run_name="__main__")
         finally:
             if saved_runtime_trainer is not None:
-                sys.modules["glm_kl0.runtime.trainer"] = saved_runtime_trainer
+                sys.modules["megatron_kl0.runtime.trainer"] = saved_runtime_trainer
             else:
-                sys.modules.pop("glm_kl0.runtime.trainer", None)
+                sys.modules.pop("megatron_kl0.runtime.trainer", None)
         self.assertEqual(called, ["main_called"])
 
 
@@ -415,7 +415,7 @@ class TestSharedExecutionPaths(unittest.TestCase):
             rank=0,
             local_rank=0,
             world_size=1,
-            run_dir=Path("/tmp/glm_kl0_arch_test"),
+            run_dir=Path("/tmp/megatron_kl0_arch_test"),
             args=None,
             models=[],
             model=None,
@@ -444,8 +444,8 @@ class TestSharedExecutionPaths(unittest.TestCase):
             return ["s2"], ["lp2"], 3.0, 4.0
 
         with patch.dict(sys.modules, {"torch": fake_torch}):
-            with patch("glm_kl0.rollout.backends.rollout_batched", side_effect=_fake_batched), patch(
-                "glm_kl0.rollout.backends.rollout_sequential", side_effect=_fake_seq
+            with patch("megatron_kl0.rollout.backends.rollout_batched", side_effect=_fake_batched), patch(
+                "megatron_kl0.rollout.backends.rollout_sequential", side_effect=_fake_seq
             ):
                 r1 = run_rollout(fake_ctx, cfg, "piecewise_graph", [[1, 2]], 16, 42)
                 self.assertIsInstance(r1, RolloutResult)
@@ -487,14 +487,14 @@ class TestSharedExecutionPaths(unittest.TestCase):
         slime_models.glm5 = glm5_pkg
         slime_plugins.models = slime_models
 
-        fake_blocked_mod = types.ModuleType("glm_kl0.kernels.blocked_dsa")
+        fake_blocked_mod = types.ModuleType("megatron_kl0.kernels.blocked_dsa")
         fake_blocked_mod.blocked = fake_blocked
 
         ctx = RuntimeContext(
             rank=0,
             local_rank=0,
             world_size=1,
-            run_dir=Path("/tmp/glm_kl0_arch_test"),
+            run_dir=Path("/tmp/megatron_kl0_arch_test"),
             args=None,
             models=[],
             model=None,
@@ -515,9 +515,9 @@ class TestSharedExecutionPaths(unittest.TestCase):
             "slime_plugins.models.glm5": glm5_pkg,
             "slime_plugins.models.glm5.ops": glm5_ops,
             "slime_plugins.models.glm5.ops.sparse_mla": sparse_mla,
-            "glm_kl0.kernels.blocked_dsa": fake_blocked_mod,
+            "megatron_kl0.kernels.blocked_dsa": fake_blocked_mod,
         }
-        import glm_kl0.kernels as kernels_pkg
+        import megatron_kl0.kernels as kernels_pkg
 
         with patch.dict(sys.modules, mods):
             with patch.object(kernels_pkg, "blocked_dsa", fake_blocked_mod, create=True):
@@ -531,7 +531,7 @@ class TestSharedExecutionPaths(unittest.TestCase):
         self.assertEqual(recorded, [("blocked", 256), ("native", 128)])
 
     def test_training_step_shared_helper(self):
-        from glm_kl0.training.step import make_multi_batch, make_single_batch, run_train_step
+        from megatron_kl0.training.step import make_multi_batch, make_single_batch, run_train_step
 
         fake_torch = types.ModuleType("torch")
         fake_torch.int = "int32"
@@ -557,7 +557,7 @@ class TestSharedExecutionPaths(unittest.TestCase):
             rank=1,
             local_rank=1,
             world_size=4,
-            run_dir=Path("/tmp/glm_kl0_step_test"),
+            run_dir=Path("/tmp/megatron_kl0_step_test"),
             args="args",
             models=["m"],
             model=_FakeModel(),
@@ -590,7 +590,7 @@ class TestSharedExecutionPaths(unittest.TestCase):
             self.assertEqual(train_calls[0][:3], (3, 2, 8))
 
     def test_slime_prepare_and_forward_packed_batch(self):
-        from glm_kl0.integrations.slime import DEFAULT_BATCH_KEYS, forward_packed_batch, prepare_packed_batch
+        from megatron_kl0.integrations.slime import DEFAULT_BATCH_KEYS, forward_packed_batch, prepare_packed_batch
 
         captured = {}
 
@@ -731,7 +731,7 @@ class TestSharedExecutionPaths(unittest.TestCase):
         self.assertIs(writable_opt.step, _orig_step)
 
     def test_training_step_timer_starts_before_batch_and_iterator_creation(self):
-        from glm_kl0.training.step import run_train_step
+        from megatron_kl0.training.step import run_train_step
 
         events: list[str] = []
         tick = [0.0]
@@ -772,7 +772,7 @@ class TestSharedExecutionPaths(unittest.TestCase):
             rank=0,
             local_rank=0,
             world_size=1,
-            run_dir=Path("/tmp/glm_kl0_step_timer"),
+            run_dir=Path("/tmp/megatron_kl0_step_timer"),
             args="args",
             models=["m"],
             model=_FakeModel(),
@@ -788,7 +788,7 @@ class TestSharedExecutionPaths(unittest.TestCase):
         )
 
         with patch.dict(sys.modules, {"torch": fake_torch}), patch(
-            "glm_kl0.training.step.time.perf_counter", side_effect=_fake_perf_counter
+            "megatron_kl0.training.step.time.perf_counter", side_effect=_fake_perf_counter
         ):
             res = run_train_step(ctx, 0, [[1, 2, 3], [4, 5, 6]], 2, b_global=2)
 
@@ -803,7 +803,7 @@ class TestSharedExecutionPaths(unittest.TestCase):
         self.assertLess(events.index("cuda_sync"), t1_idx)
 
     def test_shared_single_token_decode_path_for_sample_and_sequential(self):
-        from glm_kl0.rollout.backends import rollout_sequential, sample_single_sequence
+        from megatron_kl0.rollout.backends import rollout_sequential, sample_single_sequence
 
         class _FakeTensor:
             def __init__(self, data):
@@ -905,7 +905,7 @@ class TestSharedExecutionPaths(unittest.TestCase):
             rank=0,
             local_rank=0,
             world_size=1,
-            run_dir=Path("/tmp/glm_kl0_shared_seq"),
+            run_dir=Path("/tmp/megatron_kl0_shared_seq"),
             args=types.SimpleNamespace(
                 data_pad_size_multiplier=128, allgather_cp=False, log_probs_chunk_size=1
             ),
@@ -933,19 +933,19 @@ class TestSharedExecutionPaths(unittest.TestCase):
             def __exit__(self, *exc):
                 return None
 
-        fake_compact_mod = types.ModuleType("glm_kl0.rollout.cache.compact_dsa")
+        fake_compact_mod = types.ModuleType("megatron_kl0.rollout.cache.compact_dsa")
         fake_compact_mod.CompactDSA = _DummyCtx
-        fake_kda_mod = types.ModuleType("glm_kl0.rollout.cache.kda_cache")
+        fake_kda_mod = types.ModuleType("megatron_kl0.rollout.cache.kda_cache")
         fake_kda_mod.KdaRollout = _DummyCtx
 
         with patch.dict(
             sys.modules,
             {
                 "torch": fake_torch,
-                "glm_kl0.rollout.cache.compact_dsa": fake_compact_mod,
-                "glm_kl0.rollout.cache.kda_cache": fake_kda_mod,
+                "megatron_kl0.rollout.cache.compact_dsa": fake_compact_mod,
+                "megatron_kl0.rollout.cache.kda_cache": fake_kda_mod,
             },
-        ), patch("glm_kl0.rollout.backends.get_tp_group", return_value="tp0"):
+        ), patch("megatron_kl0.rollout.backends.get_tp_group", return_value="tp0"):
             # 1) sample_single_sequence with forced tokens & audit rows
             forced = _FakeTensor([77, 88])
             toks, lps, rows = sample_single_sequence(

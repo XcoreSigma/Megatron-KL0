@@ -44,8 +44,8 @@ BF16，EP4，TP/PP/CP 均为 1，训练与采样共享模型。使用因果 KDA�
 
 **两个结论要分开使用**
 
-1. 要保留原训练轨迹，使用 [matched](../../src/glm_kl0/determinism/dynamic_rows.py)。只在 decode 给两处投影补到训练所用的 2,176 行，取回原行数，其他模块继续增量计算。与 control 的入选组均为 0、3、4、7。所有 16 份候选和 16 份训练 JSON 逐字节一致。
-2. 要让投影形状独立于上下文长度，可继续评估 [mHC](../../src/glm_kl0/determinism/mhc_tiles.py) 与 [路由](../../src/glm_kl0/determinism/router_tiles.py) 在采样和训练中都按 128 行切块的路径。它改变了训练数值轨迹，入选组为 0、3、5、7。与同样切块的无缓存 rcontrol 比较，16 份候选及 16 份训练 JSON 均逐字节相同。
+1. 要保留原训练轨迹，使用 [matched](../../src/megatron_kl0/determinism/dynamic_rows.py)。只在 decode 给两处投影补到训练所用的 2,176 行，取回原行数，其他模块继续增量计算。与 control 的入选组均为 0、3、4、7。所有 16 份候选和 16 份训练 JSON 逐字节一致。
+2. 要让投影形状独立于上下文长度，可继续评估 [mHC](../../src/megatron_kl0/determinism/mhc_tiles.py) 与 [路由](../../src/megatron_kl0/determinism/router_tiles.py) 在采样和训练中都按 128 行切块的路径。它改变了训练数值轨迹，入选组为 0、3、5、7。与同样切块的无缓存 rcontrol 比较，16 份候选及 16 份训练 JSON 均逐字节相同。
 
 每 rank 每步审计 240 份梯度和 594 个参数，以及各 rank 的 Adam 状态。不同数值路径的比较说明，仅凭采样结果看似相同无法认定 KL0。上述结果不外推到 8/45 层真实模型、其他行数、长回复或多节点。4 层上的吞吐收益、真实权重断点恢复、原始奖励与独立推理引擎待测。
 

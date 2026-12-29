@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from glm_kl0.bench.timeline import analyze, partition, tile_span
+from megatron_kl0.bench.timeline import analyze, partition, tile_span
 
 
 class TestTimeline(unittest.TestCase):

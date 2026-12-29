@@ -6,7 +6,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from glm_kl0.config import KL0Config
+from megatron_kl0.config import KL0Config
 
 
 class TestConfigAndIntegrity(unittest.TestCase):

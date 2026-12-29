@@ -10,7 +10,7 @@ except ModuleNotFoundError:
 @unittest.skipUnless(torch is not None, "PyTorch is not installed in this environment")
 class TestFixedMoEPadding(unittest.TestCase):
     def test_pack_unpack_roundtrip_and_grad(self):
-        from glm_kl0.determinism.fixed_moe import Pack, Unpack, build_pack_indices, compute_padded_sizes
+        from megatron_kl0.determinism.fixed_moe import Pack, Unpack, build_pack_indices, compute_padded_sizes
 
         for counts in ([0, 1, 127, 128, 129, 0, 255, 256, 257, 2048], [0, 0], [1, 0, 2]):
             sizes = compute_padded_sizes(counts, "floor", capacity=2048)

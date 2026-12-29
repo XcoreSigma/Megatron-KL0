@@ -6,15 +6,15 @@ import types
 import unittest
 from unittest.mock import patch
 
-from glm_kl0.config import KL0Config
-from glm_kl0.determinism.fla_autotune import (
+from megatron_kl0.config import KL0Config
+from megatron_kl0.determinism.fla_autotune import (
     PIN_SPECS,
     _PinSpec,
     install as install_fla_autotune,
     select_pinned_config,
     unwrap_autotuner,
 )
-from glm_kl0.installer import install_kl0
+from megatron_kl0.installer import install_kl0
 
 
 class _FakeConfig:
@@ -148,7 +148,7 @@ class TestFlaAutotuneCPU(unittest.TestCase):
         with patch.dict(sys.modules, {"torch": fake_torch}), patch.object(
             KL0Config, "validate", return_value=cfg
         ), patch(
-            "glm_kl0.determinism.fla_autotune.install",
+            "megatron_kl0.determinism.fla_autotune.install",
             return_value=({"fla.modules.l2norm.l2norm_fwd_kernel": "BT: 8, num_warps: 2"}, lambda: restored.append(1)),
         ):
             report = install_kl0(model=None, config=cfg)

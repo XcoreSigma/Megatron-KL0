@@ -1,6 +1,8 @@
-# glm-kl0
+# Megatron-KL0
 
-Single-framework Megatron strict **KL0** (bit-exact train-inference alignment), **deterministic backward**, and **dual-cache / piecewise CUDA-graphed incremental rollout** for **GLM-5.3-Flash** (KDA + DSA + MoE) on H200.
+**Bit-exact rollout and deterministic training for Megatron-LM**
+
+Megatron-KL0 shares weights between rollout and training to keep sampled-token log probabilities bit-exact. It supports **GLM-5.3-Flash** (KDA + DSA + MoE) on H200 with dual-cache decoding and piecewise CUDA graphs.
 
 All operator patches and KL0 guards are implemented as standalone, non-invasive Python modules mounted at runtime — no upstream modifications to Megatron-LM, `slime`, FLA, or TileLang source trees are required.
 
@@ -19,8 +21,9 @@ All operator patches and KL0 guards are implemented as standalone, non-invasive 
 ## Repository Structure
 
 ```text
-glm-kl0/
-├── src/glm_kl0/
+Megatron-KL0/
+├── src/glm_kl0/                   # Compatibility imports for the former package name
+├── src/megatron_kl0/
 │   ├── config.py                  # KL0Config dataclass, presets ("p2" | "compat"), parse_bool_env
 │   ├── patch_registry.py          # Centralized monkeypatch registry & InstallReport.uninstall()
 │   ├── installer.py               # Runtime patch orchestrator: install_kl0, install_dsa_backward
@@ -72,7 +75,7 @@ glm-kl0/
 │   │   ├── online_grpo.py         # Online GRPO proxy reward & group selection
 │   │   ├── checkpoint.py          # Native torch_dist checkpoint save/resume
 │   │   ├── runtime.py             # Training runtime bootstrap
-│   │   └── trainer.py             # Top-level CLI orchestrator (python -m glm_kl0.training.trainer)
+│   │   └── trainer.py             # Top-level CLI orchestrator (python -m megatron_kl0.training.trainer)
 │   ├── bench/                     # Profiling/analysis utilities (L8) & E2E CLI orchestrator (e2e.py, L9)
 │   └── ops/, cache/, runtime/     # Single-identity backward-compatible legacy shims
 ├── scripts/                       # Launch scripts: run_e2e.sh, run_kl0.sh, run_profile.sh
@@ -81,6 +84,18 @@ glm-kl0/
 ```
 
 ## Quick Start
+
+### Installation and migration from glm-kl0
+
+```bash
+git clone https://github.com/XcoreSigma/Megatron-KL0.git
+cd Megatron-KL0
+python3 -m pip install -e .
+```
+
+The distribution is `megatron-kl0` and the Python package is `megatron_kl0`. If you previously installed the `glm-kl0` distribution, uninstall it before installing this checkout to avoid overlapping files. Existing clones can update their remote with `git remote set-url origin git@github.com:XcoreSigma/Megatron-KL0.git`.
+
+Existing `glm_kl0` imports and `python -m glm_kl0.runtime.trainer` remain supported. Both package names share the same modules and patch state. The `KL0_*` variables, `KL0Config`, `install_kl0()`, and `GLM_KL0_E2E` log markers are unchanged.
 
 ### 1. Local CPU Verification (No GPU Required)
 
@@ -91,7 +106,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 ### 2. Programmatic Integration (Presets & Clean Uninstall)
 
 ```python
-from glm_kl0 import KL0Config, install_kl0
+from megatron_kl0 import KL0Config, install_kl0
 
 # Default fastest strict KL0 ("p2") or historical operator stack ("compat"):
 cfg = KL0Config.preset("p2")      # or KL0Config.preset("compat") / KL0Config.from_env()
@@ -172,7 +187,7 @@ bash scripts/run_profile.sh
 | Transformer Engine | `2.18.0` |
 | Transformers | `5.12.1` |
 | `blake3` | `1.0.10` |
-| Megatron-LM (`megatron-core`) | `0.20.0` (container base commit `a9e654dcfed7` with container-baked GLM-5/slime patches; unmodified by `glm-kl0`) |
+| Megatron-LM (`megatron-core`) | `0.20.0` (container base commit `a9e654dcfed7` with container-baked GLM-5/slime patches; unmodified by `Megatron-KL0`) |
 | `slime` | `0.4.0` (unmodified on disk; mounted via `PYTHONPATH`) |
 
 ## Current Scope & Known Boundaries
@@ -180,6 +195,6 @@ bash scripts/run_profile.sh
 - Verified on single-node H200 (4 GPUs, EP4, TP/PP/CP=1, BF16) with 4-layer real HF weights (3 KDA + 1 DSA, 288 experts) and 8-layer random-init weights (checkpoint resume & cross-node Triton pin).
 - `PiecewiseGraphDecoder` (`rollout/graph_decode.py`) currently targets the verified 4-layer layout (3 KDA + 1 DSA/MoE) with synchronous fixed-length batched decode (`B_local <= 128`).
 - `PIN_FLA_AUTOTUNE=1` is enabled by default in both `p2` and `compat` presets (`determinism/fla_autotune.py`) to pin 7 config-sensitive FLA Triton `Autotuner` targets across sequence-length `NB` buckets, ensuring strict KL0 on both fresh empty and warm Triton caches (`0/196,864` sampled-token FP32 logprob diffs across `checked_reps=[0, 1]` on H200). Setting `PIN_FLA_AUTOTUNE=0` disables this pinning and re-exposes cold-cache `NB=1` vs `NB>=3` reduction-order drift in both `piecewise_graph` and `batched_eager`.
-- `resp_logprob.py` (P0) + `sparse_output.py` (P1) passed full 16-step end-to-end parameter/gradient/Adam bit-exact audit vs `train-rows/floor` ([train_accel.md](docs/reports/train_accel.md)); on the current commit, `compat` (`KL0_PRESET=compat`, `seq`) and `p2` (`piecewise_graph`, `batched_eager`) have been verified on same-run sampler/trainer sampled-token logprobs, while step-by-step grad/param/Adam cross-auditing against historical `train-rows/floor` has not been re-run. Historical `det_logprob.py` + `indexer_tiles.py` + P2-b `PiecewiseGraphDecoder` benchmarks passed **1,079,424/1,079,424** strict KL0 positions (`R=16..1024, B=4..512`, both capture and post-`opt.step()` replay).
+- `resp_logprob.py` (P0) + `sparse_output.py` (P1) passed full 16-step end-to-end parameter/gradient/Adam bit-exact audit vs `train-rows/floor` ([train_accel.md](docs/reports/train_accel.md)); the `compat` (`seq`) self-check predates FLA pinning. The cold/warm cache checks above cover `p2`. A step-by-step gradient, parameter, and Adam comparison against historical `train-rows/floor` has not been repeated with pinning enabled. Historical `det_logprob.py` + `indexer_tiles.py` + P2-b `PiecewiseGraphDecoder` benchmarks passed **1,079,424/1,079,424** strict KL0 positions (`R=16..1024, B=4..512`, both capture and post-`opt.step()` replay).
 - Next milestones: unknown-EOS continuous batching over `PiecewiseGraphDecoder`, multi-node / full 45-layer generalization, and FP8 deterministic decode investigation.
 - See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed design rationale.

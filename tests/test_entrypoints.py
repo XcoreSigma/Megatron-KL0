@@ -13,9 +13,9 @@ import types
 import unittest
 from unittest.mock import patch
 
-from glm_kl0 import KL0Config, install_kl0, parse_bool_env
-from glm_kl0.bench.timing import PROFILE_FORBIDDEN_FLAGS, check_profile_env
-from glm_kl0.integrations.megatron import RuntimeContext, attach_dsa_bwd_observer
+from megatron_kl0 import KL0Config, install_kl0, parse_bool_env
+from megatron_kl0.bench.timing import PROFILE_FORBIDDEN_FLAGS, check_profile_env
+from megatron_kl0.integrations.megatron import RuntimeContext, attach_dsa_bwd_observer
 
 
 class _FakeQ:
@@ -28,7 +28,7 @@ def _make_ctx() -> RuntimeContext:
         rank=0,
         local_rank=0,
         world_size=1,
-        run_dir=Path("/tmp/glm_kl0_test"),
+        run_dir=Path("/tmp/megatron_kl0_test"),
         args=None,
         models=[],
         model=None,
@@ -142,16 +142,16 @@ class TestDsaBwdObserver(unittest.TestCase):
             recorded.append(("persistent", q.shape[0], kw))
             return "persistent"
 
-        fake_persistent_mod = types.ModuleType("glm_kl0.kernels.persistent_dsa")
+        fake_persistent_mod = types.ModuleType("megatron_kl0.kernels.persistent_dsa")
         fake_persistent_mod.persistent = fake_persistent
         mods, sparse_mla = _fake_sparse_mla_modules(native_fn)
         mods["torch"] = _fake_torch_module()
-        mods["glm_kl0.kernels.persistent_dsa"] = fake_persistent_mod
+        mods["megatron_kl0.kernels.persistent_dsa"] = fake_persistent_mod
 
         ctx = _make_ctx()
         cfg = _minimal_dsa_cfg("persistent")
         with patch.dict(sys.modules, mods):
-            import glm_kl0.kernels as kernels_pkg
+            import megatron_kl0.kernels as kernels_pkg
 
             with patch.object(kernels_pkg, "persistent_dsa", fake_persistent_mod, create=True):
                 with patch.object(KL0Config, "validate", return_value=cfg):
@@ -178,16 +178,16 @@ class TestDsaBwdObserver(unittest.TestCase):
             recorded.append(("blocked", q.shape[0]))
             return "blocked"
 
-        fake_blocked_mod = types.ModuleType("glm_kl0.kernels.blocked_dsa")
+        fake_blocked_mod = types.ModuleType("megatron_kl0.kernels.blocked_dsa")
         fake_blocked_mod.blocked = fake_blocked
         mods, sparse_mla = _fake_sparse_mla_modules(native_fn)
         mods["torch"] = _fake_torch_module()
-        mods["glm_kl0.kernels.blocked_dsa"] = fake_blocked_mod
+        mods["megatron_kl0.kernels.blocked_dsa"] = fake_blocked_mod
 
         ctx = _make_ctx()
         cfg = _minimal_dsa_cfg("blocked")
         with patch.dict(sys.modules, mods):
-            import glm_kl0.kernels as kernels_pkg
+            import megatron_kl0.kernels as kernels_pkg
 
             attach_dsa_bwd_observer(ctx, sparse_mla_module=sparse_mla)
             with patch.object(kernels_pkg, "blocked_dsa", fake_blocked_mod, create=True):
@@ -232,17 +232,17 @@ class TestDsaBwdObserver(unittest.TestCase):
             recorded.append(("blocked", q.shape[0]))
             return "blocked"
 
-        fake_blocked_mod = types.ModuleType("glm_kl0.kernels.blocked_dsa")
+        fake_blocked_mod = types.ModuleType("megatron_kl0.kernels.blocked_dsa")
         fake_blocked_mod.blocked = fake_blocked
         mods, sparse_mla = _fake_sparse_mla_modules(native_fn)
         fake_torch = _fake_torch_module()
         mods["torch"] = fake_torch
-        mods["glm_kl0.kernels.blocked_dsa"] = fake_blocked_mod
+        mods["megatron_kl0.kernels.blocked_dsa"] = fake_blocked_mod
 
         ctx = _make_ctx()
         cfg = _minimal_dsa_cfg("blocked")
         with patch.dict(sys.modules, mods):
-            import glm_kl0.kernels as kernels_pkg
+            import megatron_kl0.kernels as kernels_pkg
 
             attach_dsa_bwd_observer(ctx, sparse_mla_module=sparse_mla)
             with patch.object(kernels_pkg, "blocked_dsa", fake_blocked_mod, create=True):
@@ -268,7 +268,7 @@ class TestDsaBwdObserver(unittest.TestCase):
 
 class TestE2EAndRuntimeHelpers(unittest.TestCase):
     def test_parse_cases_and_resolve_backend(self):
-        from glm_kl0.bench.e2e import parse_cases, resolve_backend
+        from megatron_kl0.bench.e2e import parse_cases, resolve_backend
 
         self.assertEqual(parse_cases("16:4, 512:64"), [(16, 4), (512, 64)])
         with self.assertRaises(ValueError):
@@ -293,7 +293,7 @@ class TestE2EAndRuntimeHelpers(unittest.TestCase):
             self.assertEqual(resolve_backend(p2_cfg), "seq")
 
     def test_build_prompt_pool_guards_and_sizing(self):
-        from glm_kl0.bench.e2e import build_prompt_pool
+        from megatron_kl0.bench.e2e import build_prompt_pool
 
         # P0-2: empty lines / zero tokens must raise instead of looping forever
         with self.assertRaises(ValueError):
@@ -375,7 +375,7 @@ class TestE2EAndRuntimeHelpers(unittest.TestCase):
             self.assertNotIn("--deterministic-mode", res_native["ARGS"])
 
     def test_online_grpo_edit_distance(self):
-        from glm_kl0.training.online_grpo import edit_distance
+        from megatron_kl0.training.online_grpo import edit_distance
 
         self.assertEqual(edit_distance("42", "42"), 0)
         self.assertEqual(edit_distance("kitten", "sitting"), 3)
@@ -397,18 +397,18 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
         mods["torch.nn"] = fake_torch_nn
 
         # Force a runtime failure after allow_bf16_reduced_precision_reduction and dsa_backward are mutated.
-        failing_kda = types.ModuleType("glm_kl0.kernels.causal_kda")
+        failing_kda = types.ModuleType("megatron_kl0.kernels.causal_kda")
 
         def _boom(_cache_dir):
             raise RuntimeError("boom during causal_kda.install")
 
         failing_kda.install = _boom
         failing_kda.uninstall = lambda: None
-        mods["glm_kl0.kernels.causal_kda"] = failing_kda
+        mods["megatron_kl0.kernels.causal_kda"] = failing_kda
 
-        fake_blocked_mod = types.ModuleType("glm_kl0.kernels.blocked_dsa")
+        fake_blocked_mod = types.ModuleType("megatron_kl0.kernels.blocked_dsa")
         fake_blocked_mod.blocked = lambda q, *a, **kw: "blocked"
-        mods["glm_kl0.kernels.blocked_dsa"] = fake_blocked_mod
+        mods["megatron_kl0.kernels.blocked_dsa"] = fake_blocked_mod
 
         cfg = KL0Config(
             dsa_backward="blocked",
@@ -433,7 +433,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             with patch.dict(sys.modules, mods):
-                import glm_kl0.kernels as kernels_pkg
+                import megatron_kl0.kernels as kernels_pkg
 
                 with patch.object(kernels_pkg, "causal_kda", failing_kda, create=True), patch.object(
                     kernels_pkg, "blocked_dsa", fake_blocked_mod, create=True
@@ -634,7 +634,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
         )
 
         # Fake canonical rollout.graph_decode with cache clear
-        graph_dec_mod = types.ModuleType("glm_kl0.rollout.graph_decode")
+        graph_dec_mod = types.ModuleType("megatron_kl0.rollout.graph_decode")
         graph_dec_mod._GRAPH_DECODER_CACHE = {}
 
         def _fake_clear_cache(target_model=None):
@@ -652,18 +652,18 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
             return len(keys)
 
         graph_dec_mod.clear_graph_decoder_cache = _fake_clear_cache
-        mods["glm_kl0.rollout.graph_decode"] = graph_dec_mod
+        mods["megatron_kl0.rollout.graph_decode"] = graph_dec_mod
 
         # Stub GPU-only patch modules while keeping REAL tiled.py, indexer_tiles.py, sparse_output.py
-        persistent_mod = types.ModuleType("glm_kl0.kernels.persistent_dsa")
+        persistent_mod = types.ModuleType("megatron_kl0.kernels.persistent_dsa")
         persistent_mod.persistent = lambda q, *a, **kw: "persistent"
 
         kda_state = {"installed": False}
-        causal_kda_mod = types.ModuleType("glm_kl0.kernels.causal_kda")
+        causal_kda_mod = types.ModuleType("megatron_kl0.kernels.causal_kda")
         causal_kda_mod.install = lambda _d: kda_state.__setitem__("installed", True)
         causal_kda_mod.uninstall = lambda: kda_state.__setitem__("installed", False)
 
-        fast_dsa_mod = types.ModuleType("glm_kl0.kernels.fast_dsa")
+        fast_dsa_mod = types.ModuleType("megatron_kl0.kernels.fast_dsa")
 
         def _install_fast_dsa():
             origs = ((attn_mod, "pooled_indexer_topk", attn_mod.pooled_indexer_topk),)
@@ -672,7 +672,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
 
         fast_dsa_mod.install = _install_fast_dsa
 
-        sparse_order_mod = types.ModuleType("glm_kl0.kernels.sparse_order")
+        sparse_order_mod = types.ModuleType("megatron_kl0.kernels.sparse_order")
 
         def _install_sparse_order():
             origs = ((attn_mod, "pooled_indexer_topk", attn_mod.pooled_indexer_topk),)
@@ -681,7 +681,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
 
         sparse_order_mod.install = _install_sparse_order
 
-        fast_mhc_mod = types.ModuleType("glm_kl0.kernels.fast_mhc")
+        fast_mhc_mod = types.ModuleType("megatron_kl0.kernels.fast_mhc")
 
         def _install_fast_mhc():
             op, oq = glm5_next_mod.mhc_pre, glm5_next_mod.mhc_post
@@ -691,7 +691,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
 
         fast_mhc_mod.install = _install_fast_mhc
 
-        mhc_tiles_mod = types.ModuleType("glm_kl0.determinism.mhc_tiles")
+        mhc_tiles_mod = types.ModuleType("megatron_kl0.determinism.mhc_tiles")
 
         def _install_mhc_tiles():
             op = glm5_next_mod.mhc_pre
@@ -700,7 +700,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
 
         mhc_tiles_mod.install = _install_mhc_tiles
 
-        router_tiles_mod = types.ModuleType("glm_kl0.determinism.router_tiles")
+        router_tiles_mod = types.ModuleType("megatron_kl0.determinism.router_tiles")
 
         def _install_router(model, *, tile=128):
             orig = model.router.gating
@@ -709,7 +709,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
 
         router_tiles_mod.install = _install_router
 
-        fast_moe_mod = types.ModuleType("glm_kl0.determinism.fast_moe_pad")
+        fast_moe_mod = types.ModuleType("megatron_kl0.determinism.fast_moe_pad")
 
         def _install_fast_moe(model, cap, **kw):
             orig = _FakeTEGroupedMLP.forward
@@ -718,7 +718,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
 
         fast_moe_mod.install_fast = _install_fast_moe
 
-        fixed_moe_mod = types.ModuleType("glm_kl0.determinism.fixed_moe")
+        fixed_moe_mod = types.ModuleType("megatron_kl0.determinism.fixed_moe")
 
         def _install_fixed_moe(model, cap, **kw):
             orig = _FakeTEGroupedMLP.forward
@@ -728,7 +728,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
         fixed_moe_mod.install = _install_fixed_moe
 
         resp_lp_state = {"installed": False, "triton": None}
-        resp_lp_mod = types.ModuleType("glm_kl0.training.resp_logprob")
+        resp_lp_mod = types.ModuleType("megatron_kl0.training.resp_logprob")
 
         def _install_resp_lp(*, use_triton=False):
             resp_lp_state["installed"] = True
@@ -742,7 +742,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
         resp_lp_mod.uninstall = _uninstall_resp_lp
 
         fla_at_state = {"installed": False}
-        fla_at_mod = types.ModuleType("glm_kl0.determinism.fla_autotune")
+        fla_at_mod = types.ModuleType("megatron_kl0.determinism.fla_autotune")
 
         def _install_fla_at():
             fla_at_state["installed"] = True
@@ -756,17 +756,17 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
 
         mods.update(
             {
-                "glm_kl0.kernels.persistent_dsa": persistent_mod,
-                "glm_kl0.kernels.causal_kda": causal_kda_mod,
-                "glm_kl0.kernels.fast_dsa": fast_dsa_mod,
-                "glm_kl0.kernels.sparse_order": sparse_order_mod,
-                "glm_kl0.kernels.fast_mhc": fast_mhc_mod,
-                "glm_kl0.determinism.fla_autotune": fla_at_mod,
-                "glm_kl0.determinism.mhc_tiles": mhc_tiles_mod,
-                "glm_kl0.determinism.router_tiles": router_tiles_mod,
-                "glm_kl0.determinism.fast_moe_pad": fast_moe_mod,
-                "glm_kl0.determinism.fixed_moe": fixed_moe_mod,
-                "glm_kl0.training.resp_logprob": resp_lp_mod,
+                "megatron_kl0.kernels.persistent_dsa": persistent_mod,
+                "megatron_kl0.kernels.causal_kda": causal_kda_mod,
+                "megatron_kl0.kernels.fast_dsa": fast_dsa_mod,
+                "megatron_kl0.kernels.sparse_order": sparse_order_mod,
+                "megatron_kl0.kernels.fast_mhc": fast_mhc_mod,
+                "megatron_kl0.determinism.fla_autotune": fla_at_mod,
+                "megatron_kl0.determinism.mhc_tiles": mhc_tiles_mod,
+                "megatron_kl0.determinism.router_tiles": router_tiles_mod,
+                "megatron_kl0.determinism.fast_moe_pad": fast_moe_mod,
+                "megatron_kl0.determinism.fixed_moe": fixed_moe_mod,
+                "megatron_kl0.training.resp_logprob": resp_lp_mod,
             }
         )
 
@@ -782,9 +782,9 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
 
             with contextlib.ExitStack() as stack:
                 stack.enter_context(patch.dict(sys.modules, mods))
-                import glm_kl0.determinism as det_pkg
-                import glm_kl0.kernels as kernels_pkg
-                import glm_kl0.training as train_pkg
+                import megatron_kl0.determinism as det_pkg
+                import megatron_kl0.kernels as kernels_pkg
+                import megatron_kl0.training as train_pkg
 
                 stack.enter_context(patch.object(kernels_pkg, "persistent_dsa", persistent_mod, create=True))
                 stack.enter_context(patch.object(kernels_pkg, "causal_kda", causal_kda_mod, create=True))
@@ -802,15 +802,15 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                 saved_real = {
                     name: sys.modules.pop(name, None)
                     for name in (
-                        "glm_kl0.determinism.tiled",
-                        "glm_kl0.determinism.indexer_tiles",
-                        "glm_kl0.training.sparse_output",
+                        "megatron_kl0.determinism.tiled",
+                        "megatron_kl0.determinism.indexer_tiles",
+                        "megatron_kl0.training.sparse_output",
                     )
                 }
                 try:
-                    tiled_mod = importlib.import_module("glm_kl0.determinism.tiled")
-                    idx_mod = importlib.import_module("glm_kl0.determinism.indexer_tiles")
-                    so_mod = importlib.import_module("glm_kl0.training.sparse_output")
+                    tiled_mod = importlib.import_module("megatron_kl0.determinism.tiled")
+                    idx_mod = importlib.import_module("megatron_kl0.determinism.indexer_tiles")
+                    so_mod = importlib.import_module("megatron_kl0.training.sparse_output")
                     stack.enter_context(patch.object(det_pkg, "tiled", tiled_mod, create=True))
                     stack.enter_context(patch.object(det_pkg, "indexer_tiles", idx_mod, create=True))
                     stack.enter_context(patch.object(train_pkg, "sparse_output", so_mod, create=True))
@@ -913,10 +913,10 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
             "slime_plugins.models.glm5_next.attention": attn_mod,
         }
 
-        saved_idx = sys.modules.pop("glm_kl0.determinism.indexer_tiles", None)
+        saved_idx = sys.modules.pop("megatron_kl0.determinism.indexer_tiles", None)
         try:
             with patch.dict(sys.modules, mods):
-                idx_mod = importlib.import_module("glm_kl0.determinism.indexer_tiles")
+                idx_mod = importlib.import_module("megatron_kl0.determinism.indexer_tiles")
                 self.assertIsNone(idx_mod.get_active_tile())
                 undo = idx_mod.install(tile=128)
                 self.assertEqual(idx_mod.get_active_tile(), 128)
@@ -927,9 +927,9 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                 self.assertIs(_FakePooledIndexer.forward, orig_indexer_fwd)
         finally:
             if saved_idx is not None:
-                sys.modules["glm_kl0.determinism.indexer_tiles"] = saved_idx
+                sys.modules["megatron_kl0.determinism.indexer_tiles"] = saved_idx
             else:
-                sys.modules.pop("glm_kl0.determinism.indexer_tiles", None)
+                sys.modules.pop("megatron_kl0.determinism.indexer_tiles", None)
 
     def test_subinstaller_failures_leave_zero_residual_mutations(self):
         fake_torch = _fake_torch_module()
@@ -998,17 +998,17 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
             moe_mask_dummy=False,
         )
 
-        saved_so = sys.modules.pop("glm_kl0.training.sparse_output", None)
-        saved_rlp = sys.modules.pop("glm_kl0.training.resp_logprob", None)
-        saved_tiled = sys.modules.pop("glm_kl0.determinism.tiled", None)
+        saved_so = sys.modules.pop("megatron_kl0.training.sparse_output", None)
+        saved_rlp = sys.modules.pop("megatron_kl0.training.resp_logprob", None)
+        saved_tiled = sys.modules.pop("megatron_kl0.determinism.tiled", None)
         try:
             with patch.dict(sys.modules, mods):
-                tiled_mod = importlib.import_module("glm_kl0.determinism.tiled")
-                so_mod = importlib.import_module("glm_kl0.training.sparse_output")
-                rlp_mod = importlib.import_module("glm_kl0.training.resp_logprob")
-                import glm_kl0.determinism as det_pkg
-                import glm_kl0.kernels as kernels_pkg
-                import glm_kl0.training as train_pkg
+                tiled_mod = importlib.import_module("megatron_kl0.determinism.tiled")
+                so_mod = importlib.import_module("megatron_kl0.training.sparse_output")
+                rlp_mod = importlib.import_module("megatron_kl0.training.resp_logprob")
+                import megatron_kl0.determinism as det_pkg
+                import megatron_kl0.kernels as kernels_pkg
+                import megatron_kl0.training as train_pkg
 
                 with patch.object(det_pkg, "tiled", tiled_mod, create=True), patch.object(
                     train_pkg, "sparse_output", so_mod, create=True
@@ -1027,7 +1027,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                 if had_det_attr:
                     delattr(kernels_pkg, "det_logprob")
                 try:
-                    with patch.dict(sys.modules, {"glm_kl0.kernels.det_logprob": None}):
+                    with patch.dict(sys.modules, {"megatron_kl0.kernels.det_logprob": None}):
                         with self.assertRaises(ImportError):
                             rlp_mod.install(use_triton=True)
                 finally:
@@ -1037,9 +1037,9 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                 self.assertIs(slime_loss.get_log_probs_and_entropy, orig_get_lp)
         finally:
             for name, prev in (
-                ("glm_kl0.training.sparse_output", saved_so),
-                ("glm_kl0.training.resp_logprob", saved_rlp),
-                ("glm_kl0.determinism.tiled", saved_tiled),
+                ("megatron_kl0.training.sparse_output", saved_so),
+                ("megatron_kl0.training.resp_logprob", saved_rlp),
+                ("megatron_kl0.determinism.tiled", saved_tiled),
             ):
                 if prev is not None:
                     sys.modules[name] = prev

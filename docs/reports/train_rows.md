@@ -8,7 +8,7 @@
 
 沿用 4 层 GLM-5.3-Flash 真实 HF 子集，FP8 权重按块还原至 BF16，288 个专家，EP4，每 rank 72 个本地专家。TP、PP、CP 均为 1。采样固定使用稳定 DSA 索引、DSA KV、KDA 块边界缓存、非空专家 128 行分桶和单行 logprob。训练和采样均切分 mHC 与路由投影，使用 Persistent CTA 反向、固定优势、相同 Adam 和随机种子。
 
-只改变训练端 [TEGroupedMLP 行数和搬运](../../src/glm_kl0/determinism/fixed_moe.py)。TRAIN_PAD=fixed 保留原每专家 2,048 行。active 跳过零行专家，非空向上取整到 128 的倍数。floor 在此基础上将非空专家的最小值设为 256。通过每个专家前面的补齐行数前缀和生成严格递增的索引，按原顺序搬运隐藏状态和路由概率。反向执行相反的 gather 或 scatter，省去重复索引归约。按负载分桶不会丢 token。原始 2,048 行断言仍保留。
+只改变训练端 [TEGroupedMLP 行数和搬运](../../src/megatron_kl0/determinism/fixed_moe.py)。TRAIN_PAD=fixed 保留原每专家 2,048 行。active 跳过零行专家，非空向上取整到 128 的倍数。floor 在此基础上将非空专家的最小值设为 256。通过每个专家前面的补齐行数前缀和生成严格递增的索引，按原顺序搬运隐藏状态和路由概率。反向执行相反的 gather 或 scatter，省去重复索引归约。按负载分桶不会丢 token。原始 2,048 行断言仍保留。
 
 ## 正确性
 
