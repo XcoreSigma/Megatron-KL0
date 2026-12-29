@@ -12,6 +12,15 @@ from megatron_kl0.integrations.slime import (
     get_slime_logprob_fn,
     prepare_packed_batch,
 )
+from megatron_kl0.rollout.continuous import (
+    CompletedSequence,
+    ContinuousBatchScheduler,
+    ContinuousRolloutMetrics,
+    ContinuousRolloutResult,
+    RolloutRequest,
+    build_rollout_requests,
+    rollout_continuous,
+)
 
 
 @dataclass
@@ -382,10 +391,17 @@ def run_rollout(
 
 
 __all__ = [
+    "CompletedSequence",
+    "ContinuousBatchScheduler",
+    "ContinuousRolloutMetrics",
+    "ContinuousRolloutResult",
+    "RolloutRequest",
     "RolloutResult",
+    "build_rollout_requests",
     "decode_single_token_step",
     "get_sample_logprob_fn",
     "rollout_batched",
+    "rollout_continuous",
     "rollout_sequential",
     "run_rollout",
     "sample_single_sequence",

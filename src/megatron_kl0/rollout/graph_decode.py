@@ -63,6 +63,27 @@ def _capture_graph(fn, pool, stream):
         fla_utils.FLA_DISABLE_TENSOR_CACHE = prev_disable
 
 
+class _PinnedRing:
+    """Bounded pinned-CPU staging ring with per-slot CUDA events for race-free async H2D copies."""
+
+    def __init__(self, shape: tuple[int, ...], dtype: torch.dtype, depth: int = 16):
+        self.bufs = [torch.zeros(shape, dtype=dtype, pin_memory=True) for _ in range(depth)]
+        self.events = [torch.cuda.Event() for _ in range(depth)]
+        self.used = [False] * depth
+        self.cursor = 0
+
+    def acquire(self) -> tuple[int, torch.Tensor]:
+        idx = self.cursor
+        self.cursor = (idx + 1) % len(self.bufs)
+        if self.used[idx]:
+            self.events[idx].synchronize()
+        return idx, self.bufs[idx]
+
+    def mark_copied(self, idx: int):
+        self.events[idx].record()
+        self.used[idx] = True
+
+
 class PiecewiseGraphDecoder:
     """Persistent piecewise CUDA-graph runner bound to fixed-address rollout cache buffers."""
 
@@ -147,6 +168,24 @@ class PiecewiseGraphDecoder:
         self._body_captured = False
         self._body_graphs: dict[str, torch.cuda.CUDAGraph] = {}
         self._kda_graphs: dict[tuple[int, int, bool], torch.cuda.CUDAGraph] = {}
+        self._kda_hetero_graphs: dict[tuple[int, int, bool], torch.cuda.CUDAGraph] = {}
+        self._kda_zero_out = {
+            i: torch.zeros((batch_size, L.self_attention.heads, L.self_attention.head_dim), dtype=self.dtype, device=self.dev)
+            for i, L in enumerate(self.layers)
+            if self.is_kda[i]
+        }
+        self._slot_arange = torch.arange(batch_size, dtype=torch.long, device=self.dev)
+        self._hetero_old_idx = torch.zeros((batch_size,), dtype=torch.long, device=self.dev)
+        self._hetero_active_mask = torch.zeros((batch_size, 1, 1), dtype=torch.bool, device=self.dev)
+        self._hetero_commit_mask = torch.zeros((batch_size, 1, 1, 1), dtype=torch.bool, device=self.dev)
+        self._hetero_old_ring = _PinnedRing((batch_size,), torch.long)
+        self._hetero_act_ring = _PinnedRing((batch_size,), torch.bool)
+        self._hetero_com_ring = _PinnedRing((batch_size,), torch.bool)
+        self._dsa_idx_gpu = torch.zeros((batch_size,), dtype=torch.long, device=self.dev)
+        self._dsa_L_gpu = torch.zeros((batch_size,), dtype=torch.long, device=self.dev)
+        self._dsa_idx_ring = _PinnedRing((batch_size,), torch.long)
+        self._dsa_L_ring = _PinnedRing((batch_size,), torch.long)
+        self._dsa_pos_ring = _PinnedRing((batch_size,), torch.long)
 
     def prepare_rollout(self):
         """Reset logical counters while keeping fixed-address GPU cache buffers intact."""
@@ -154,6 +193,7 @@ class PiecewiseGraphDecoder:
             if c._alloc_done and c.batch_size == self.batch_size:
                 c.lengths = [0] * self.batch_size
                 c.uniform_len = None
+                c.active_slots = None
                 c.has_state = [False] * self.batch_size
                 c.mode = "off"
                 c.slot_idx = 0
@@ -164,6 +204,7 @@ class PiecewiseGraphDecoder:
             if c._alloc_done and c.batch_size == self.batch_size and c.max_seq_len >= self.max_seq_len:
                 c.lengths = [0] * self.batch_size
                 c.uniform_len = None
+                c.active_slots = None
                 c.mode = "off"
                 c.slot_idx = 0
                 c._attn_out.zero_()
@@ -330,9 +371,7 @@ class PiecewiseGraphDecoder:
         layer = c.layer
         B = self.batch_size
         H, Dh = layer.heads, layer.head_dim
-        L = c.uniform_len
-        assert L is not None
-        old = L % BLOCK
+        old = (c.uniform_len if c.uniform_len is not None else c.lengths[0]) % BLOCK
         seg_len = old + 1
         commit = seg_len == BLOCK
         has_state = c.has_state[0]
@@ -395,11 +434,253 @@ class PiecewiseGraphDecoder:
         if commit:
             for b in range(B):
                 c.has_state[b] = True
-        c.uniform_len = L + 1
+        if c.uniform_len is not None:
+            c.uniform_len += 1
+            c.lengths = [c.uniform_len] * B
+        else:
+            for b in range(B):
+                c.lengths[b] += 1
         c.stats["decode_steps"] += 1
         c.stats["decode_tokens"] += B
 
-    def _run_dsa_attend_eager(self, i: int):
+    def _run_kda_core_hetero_graphed(
+        self,
+        i: int,
+        active_slots: list[int],
+        seg_bucket: int,
+        any_commit: bool,
+    ):
+        """Bucketed causal graphed KDA core for heterogeneous lengths (all active slots have state).
+
+        Keyed by ``(layer_idx, seg_bucket in {16,32,48,64}, any_commit)`` so non-commit steps
+        skip ``output_final_state`` and ``c.state`` masked copies, and shorter pending chunks
+        avoid unnecessary full-64 token work while preserving bit-exact causal output.
+        """
+        from fla.modules.l2norm import l2norm_fwd
+        from fla.ops.kda.chunk import chunk_kda_fwd
+
+        c = self.layer_caches[i]
+        layer = c.layer
+        B = self.batch_size
+        H, Dh = layer.heads, layer.head_dim
+
+        key = (i, seg_bucket, any_commit)
+        g = self._kda_hetero_graphs.get(key)
+        if g is None:
+            q_new, k_new, v_new, g_new, b_new = self.kda_new[i]
+            cu_gpu = _uniform_cu(self.dev, B, seg_bucket)
+            cu_cpu = _uniform_cu_cpu(B, seg_bucket)
+            ci = _cached_chunk_indices(self.dev, B, seg_bucket)
+            scale = Dh ** -0.5
+            zero_out = self._kda_zero_out[i]
+
+            def hetero_kda_step():
+                c.pend_q[self._slot_arange, self._hetero_old_idx] = q_new
+                c.pend_k[self._slot_arange, self._hetero_old_idx] = k_new
+                c.pend_v[self._slot_arange, self._hetero_old_idx] = v_new
+                c.pend_g[self._slot_arange, self._hetero_old_idx] = g_new
+                c.pend_b[self._slot_arange, self._hetero_old_idx] = b_new
+                if seg_bucket == BLOCK:
+                    q_cat = c.pend_q.view(1, B * BLOCK, H, Dh)
+                    k_cat = c.pend_k.view(1, B * BLOCK, H, Dh)
+                    v_cat = c.pend_v.view(1, B * BLOCK, H, Dh)
+                    g_cat = c.pend_g.view(1, B * BLOCK, H, Dh)
+                    b_cat = c.pend_b.view(1, B * BLOCK, H)
+                else:
+                    q_cat = c.pend_q[:, :seg_bucket].contiguous().view(1, B * seg_bucket, H, Dh)
+                    k_cat = c.pend_k[:, :seg_bucket].contiguous().view(1, B * seg_bucket, H, Dh)
+                    v_cat = c.pend_v[:, :seg_bucket].contiguous().view(1, B * seg_bucket, H, Dh)
+                    g_cat = c.pend_g[:, :seg_bucket].contiguous().view(1, B * seg_bucket, H, Dh)
+                    b_cat = c.pend_b[:, :seg_bucket].contiguous().view(1, B * seg_bucket, H)
+                qn, _ = l2norm_fwd(q_cat)
+                kn, _ = l2norm_fwd(k_cat)
+                y_cat, final_st, *_ = chunk_kda_fwd(
+                    q=qn,
+                    k=kn,
+                    v=v_cat,
+                    g=g_cat,
+                    beta=b_cat,
+                    scale=scale,
+                    initial_state=c.state,
+                    output_final_state=any_commit,
+                    cu_seqlens=cu_gpu,
+                    cu_seqlens_cpu=cu_cpu,
+                    chunk_indices=ci,
+                    chunk_size=BLOCK,
+                    safe_gate=False,
+                    lower_bound=layer.lower_bound,
+                    use_gate_in_kernel=True,
+                    A_log=layer.A_log,
+                    dt_bias=layer.dt_bias,
+                )
+                out_raw = y_cat.view(B, seg_bucket, H, Dh)[self._slot_arange, self._hetero_old_idx]
+                self.kda_core_out[i][0].copy_(
+                    torch.where(self._hetero_active_mask, out_raw, zero_out)
+                )
+                if any_commit:
+                    c.state.copy_(torch.where(self._hetero_commit_mask, final_st, c.state))
+
+            st_bak = c.state.clone() if any_commit else None
+            pq_bak = c.pend_q.clone()
+            pk_bak = c.pend_k.clone()
+            pv_bak = c.pend_v.clone()
+            pg_bak = c.pend_g.clone()
+            pb_bak = c.pend_b.clone()
+            g = _capture_graph(hetero_kda_step, self.kda_pool, self._cap_stream)
+            if st_bak is not None:
+                c.state.copy_(st_bak)
+            c.pend_q.copy_(pq_bak)
+            c.pend_k.copy_(pk_bak)
+            c.pend_v.copy_(pv_bak)
+            c.pend_g.copy_(pg_bak)
+            c.pend_b.copy_(pb_bak)
+            self._kda_hetero_graphs[key] = g
+
+        g.replay()
+        for b in active_slots:
+            if (c.lengths[b] % BLOCK) + 1 == BLOCK:
+                c.has_state[b] = True
+            c.lengths[b] += 1
+        c.stats["decode_steps"] += 1
+        c.stats["decode_tokens"] += len(active_slots)
+
+    def _run_kda_core_hetero_eager(self, i: int, active_slots: list[int]):
+        from fla.modules.l2norm import l2norm_fwd
+        from fla.ops.kda.chunk import chunk_kda_fwd
+        from fla.ops.utils import prepare_chunk_indices
+
+        c = self.layer_caches[i]
+        layer = c.layer
+        H, Dh = layer.heads, layer.head_dim
+        if len(active_slots) < self.batch_size:
+            self.kda_core_out[i].zero_()
+        if not active_slots:
+            c.stats["decode_steps"] += 1
+            return
+
+        q_new, k_new, v_new, g_new, b_new = self.kda_new[i]
+        act_idx = torch.tensor(active_slots, dtype=torch.long, device=self.dev)
+        act_old = torch.tensor([c.lengths[b] % BLOCK for b in active_slots], dtype=torch.long, device=self.dev)
+        c.pend_q[act_idx, act_old] = q_new[act_idx]
+        c.pend_k[act_idx, act_old] = k_new[act_idx]
+        c.pend_v[act_idx, act_old] = v_new[act_idx]
+        c.pend_g[act_idx, act_old] = g_new[act_idx]
+        c.pend_b[act_idx, act_old] = b_new[act_idx]
+
+        groups: dict[tuple[bool, bool], list[int]] = {}
+        for b in active_slots:
+            old = c.lengths[b] % BLOCK
+            key = (old + 1 == BLOCK, bool(c.has_state[b]))
+            groups.setdefault(key, []).append(b)
+
+        scale = Dh ** -0.5
+        for (commit, grp_has_state), ids in groups.items():
+            lens = [(c.lengths[b] % BLOCK) + 1 for b in ids]
+            q_cat = torch.cat([c.pend_q[b, :l] for b, l in zip(ids, lens)], dim=0).unsqueeze(0).contiguous()
+            k_cat = torch.cat([c.pend_k[b, :l] for b, l in zip(ids, lens)], dim=0).unsqueeze(0).contiguous()
+            v_cat = torch.cat([c.pend_v[b, :l] for b, l in zip(ids, lens)], dim=0).unsqueeze(0).contiguous()
+            g_cat = torch.cat([c.pend_g[b, :l] for b, l in zip(ids, lens)], dim=0).unsqueeze(0).contiguous()
+            b_cat = torch.cat([c.pend_b[b, :l] for b, l in zip(ids, lens)], dim=0).unsqueeze(0).contiguous()
+            cu_list = [0]
+            for l in lens:
+                cu_list.append(cu_list[-1] + l)
+            cu_cpu = torch.tensor(cu_list, dtype=torch.int32, device="cpu")
+            cu_gpu = cu_cpu.to(self.dev)
+            ci = prepare_chunk_indices(cu_gpu, BLOCK, cu_seqlens_cpu=cu_cpu)
+            init_st = c.state[ids].contiguous() if grp_has_state else None
+            qn, _ = l2norm_fwd(q_cat)
+            kn, _ = l2norm_fwd(k_cat)
+            y_cat, final_st, *_ = chunk_kda_fwd(
+                q=qn,
+                k=kn,
+                v=v_cat,
+                g=g_cat,
+                beta=b_cat,
+                scale=scale,
+                initial_state=init_st,
+                output_final_state=commit,
+                cu_seqlens=cu_gpu,
+                cu_seqlens_cpu=cu_cpu,
+                chunk_indices=ci,
+                chunk_size=BLOCK,
+                safe_gate=False,
+                lower_bound=layer.lower_bound,
+                use_gate_in_kernel=True,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+            )
+            last_idx = torch.tensor([cu_list[k + 1] - 1 for k in range(len(ids))], dtype=torch.long, device=self.dev)
+            id_t = torch.tensor(ids, dtype=torch.long, device=self.dev)
+            self.kda_core_out[i][0, id_t] = y_cat[0, last_idx]
+            if commit:
+                c.state[id_t] = final_st
+                for b in ids:
+                    c.has_state[b] = True
+            for b in ids:
+                c.lengths[b] += 1
+
+        c.stats["decode_steps"] += 1
+        c.stats["decode_tokens"] += len(active_slots)
+
+    def _prepare_hetero_kda_meta(self, active_slots: list[int]) -> tuple[int, bool]:
+        """Populate shared GPU index/mask buffers via race-free pinned non-blocking H2D copies."""
+        c0 = self.layer_caches[0]
+        B = self.batch_size
+        active_set = set(active_slots)
+        old_i, old_cpu = self._hetero_old_ring.acquire()
+        act_i, act_cpu = self._hetero_act_ring.acquire()
+        com_i, com_cpu = self._hetero_com_ring.acquire()
+        max_old = 0
+        any_commit = False
+        for b in range(B):
+            if b in active_set:
+                old_b = c0.lengths[b] % BLOCK
+                old_cpu[b] = old_b
+                act_cpu[b] = True
+                is_com = (old_b + 1) == BLOCK
+                com_cpu[b] = is_com
+                if old_b > max_old:
+                    max_old = old_b
+                if is_com:
+                    any_commit = True
+            else:
+                old_cpu[b] = 0
+                act_cpu[b] = False
+                com_cpu[b] = False
+        seg_bucket = BLOCK if any_commit else min(BLOCK, ((max_old // 16) + 1) * 16)
+        self._hetero_old_idx.copy_(old_cpu, non_blocking=True)
+        self._hetero_old_ring.mark_copied(old_i)
+        self._hetero_active_mask.view(B).copy_(act_cpu, non_blocking=True)
+        self._hetero_act_ring.mark_copied(act_i)
+        if any_commit:
+            self._hetero_commit_mask.view(B).copy_(com_cpu, non_blocking=True)
+            self._hetero_com_ring.mark_copied(com_i)
+        return seg_bucket, any_commit
+
+    def _run_kda_core(
+        self,
+        i: int,
+        active_slots: list[int] | None,
+        *,
+        kda_mode: str = "eager",
+        seg_bucket: int = BLOCK,
+        any_commit: bool = False,
+    ):
+        c = self.layer_caches[i]
+        if kda_mode == "uniform_mod":
+            self._run_kda_core_graphed(i)
+            return
+        slots = list(range(self.batch_size)) if active_slots is None else active_slots
+        if not slots:
+            self.kda_core_out[i].zero_()
+            c.stats["decode_steps"] += 1
+            return
+        if kda_mode == "hetero_graphed":
+            self._run_kda_core_hetero_graphed(i, slots, seg_bucket, any_commit)
+        else:
+            self._run_kda_core_hetero_eager(i, slots)
+
+    def _run_dsa_attend_eager(self, i: int, active_slots: list[int] | None = None):
         c = self.layer_caches[i]
         db = self.dsa_bufs[i]
         idx = c.layer.indexer
@@ -407,49 +688,152 @@ class PiecewiseGraphDecoder:
         topk = idx.topk
         B = self.batch_size
         L = c.uniform_len
-        assert L is not None
-        end = L + 1
-        assert end <= c.max_seq_len, f"end={end} > max_seq_len={c.max_seq_len}"
+        if L is not None and (active_slots is None or len(active_slots) == B):
+            end = L + 1
+            assert end <= c.max_seq_len, f"end={end} > max_seq_len={c.max_seq_len}"
 
-        c.kv_buf[:, L, 0].copy_(db["kv_new"])
-        c.ik_buf[:, L].copy_(db["ik_new"])
-        c.gates_buf[:, L].copy_(db["g_new"])
+            c.kv_buf[:, L, 0].copy_(db["kv_new"])
+            c.ik_buf[:, L].copy_(db["ik_new"])
+            c.gates_buf[:, L].copy_(db["g_new"])
 
-        count = end // pool_size
-        if end % pool_size == 0:
-            g_idx = count - 1
+            count = end // pool_size
+            if end % pool_size == 0:
+                g_idx = count - 1
+                span = slice(g_idx * pool_size, end)
+                keys = c.ik_buf[:, span]
+                gates = c.gates_buf[:, span].float()
+                w_p = (gates + idx.index_kpool_compress_ape.float()).softmax(1)
+                c.pool_buf[:, g_idx].copy_((keys.float() * w_p).sum(1).to(keys.dtype))
+
+            if count:
+                scores = triton_indexer_scores(db["iq_new"], c.pool_buf, db["w_new"], count)[:, 0]
+            else:
+                scores = torch.empty((B, 0), dtype=torch.float32, device=self.dev)
+            c.pos_buf.fill_(end)
+            ix = select_indices_from_scores(scores, c.pos_buf, pool_size, topk)
+            ob, _ = c._mla_kernel(db["q_new"], c.kv_buf, ix.unsqueeze(1).contiguous())
+            c._attn_out[:B].copy_(ob[:, 0])
+            c.uniform_len = end
+            c.lengths = [end] * B
+            c.stats["decode_steps"] += 1
+            c.stats["decode_tokens"] += B
+            return
+
+        slots = list(range(B)) if active_slots is None else active_slots
+        if not slots:
+            c._attn_out.zero_()
+            c.stats["decode_steps"] += 1
+            return
+
+        n_act = len(slots)
+        max_end = max(c.lengths[b] for b in slots) + 1
+        assert max_end <= c.max_seq_len, f"max_end={max_end} > max_seq_len={c.max_seq_len}"
+        idx_i, idx_cpu = self._dsa_idx_ring.acquire()
+        len_i, len_cpu = self._dsa_L_ring.acquire()
+        for k, b in enumerate(slots):
+            idx_cpu[k] = b
+            len_cpu[k] = c.lengths[b]
+        if n_act < B:
+            self._dsa_idx_gpu[:n_act].copy_(idx_cpu[:n_act], non_blocking=True)
+            self._dsa_idx_ring.mark_copied(idx_i)
+            act_idx = self._dsa_idx_gpu[:n_act]
+        else:
+            act_idx = self._slot_arange
+        self._dsa_L_gpu[:n_act].copy_(len_cpu[:n_act], non_blocking=True)
+        self._dsa_L_ring.mark_copied(len_i)
+        act_L = self._dsa_L_gpu[:n_act]
+        c.kv_buf[act_idx, act_L, 0] = db["kv_new"][act_idx]
+        c.ik_buf[act_idx, act_L] = db["ik_new"][act_idx]
+        c.gates_buf[act_idx, act_L] = db["g_new"][act_idx]
+
+        ape_f = idx.index_kpool_compress_ape.float()
+        pool_updates = []
+        for b in slots:
+            end = c.lengths[b] + 1
+            c.lengths[b] = end
+            if end % pool_size == 0:
+                pool_updates.append((b, end))
+        for b, end in pool_updates:
+            g_idx = end // pool_size - 1
             span = slice(g_idx * pool_size, end)
-            keys = c.ik_buf[:, span]
-            gates = c.gates_buf[:, span].float()
-            w_p = (gates + idx.index_kpool_compress_ape.float()).softmax(1)
-            c.pool_buf[:, g_idx].copy_((keys.float() * w_p).sum(1).to(keys.dtype))
+            keys = c.ik_buf[b, span]
+            gates = c.gates_buf[b, span].float()
+            w_p = (gates + ape_f).softmax(0)
+            c.pool_buf[b, g_idx].copy_((keys.float() * w_p).sum(0).to(keys.dtype))
 
-        if count:
-            scores = triton_indexer_scores(db["iq_new"], c.pool_buf, db["w_new"], count)[:, 0]
+        active_set = set(slots)
+        pos_i, pos_cpu = self._dsa_pos_ring.acquire()
+        for b in range(B):
+            pos_cpu[b] = c.lengths[b] if b in active_set else 1
+        c.pos_buf.copy_(pos_cpu, non_blocking=True)
+        self._dsa_pos_ring.mark_copied(pos_i)
+        max_count = max_end // pool_size
+        if max_count:
+            scores = triton_indexer_scores(db["iq_new"], c.pool_buf, db["w_new"], max_count)[:, 0]
         else:
             scores = torch.empty((B, 0), dtype=torch.float32, device=self.dev)
-        c.pos_buf.fill_(end)
         ix = select_indices_from_scores(scores, c.pos_buf, pool_size, topk)
         ob, _ = c._mla_kernel(db["q_new"], c.kv_buf, ix.unsqueeze(1).contiguous())
-        c._attn_out[:B].copy_(ob[:, 0])
-        c.uniform_len = end
+        if len(slots) < B:
+            c._attn_out.zero_()
+            c._attn_out[act_idx] = ob[act_idx, 0]
+        else:
+            c._attn_out[:B].copy_(ob[:, 0])
         c.stats["decode_steps"] += 1
-        c.stats["decode_tokens"] += B
+        c.stats["decode_tokens"] += len(slots)
 
-    def step(self, cur_toks: torch.Tensor) -> torch.Tensor:
-        """Execute one full 4-layer graphed decode step for ``cur_toks: [B]`` -> ``logits [1, tile, V]``."""
+    def _ensure_cache_buffers_for_capture(self):
+        for c in self.cache.kda_layers:
+            if not c._alloc_done:
+                c._ensure_buffers(self.dev, self.dtype)
+        for c in self.cache.dsa_layers:
+            if not c._alloc_done:
+                sa = c.layer
+                idx = sa.indexer
+                c._ensure_buffers(
+                    self.dev,
+                    self.dtype,
+                    sa.kv_rank + 64,
+                    idx.dim,
+                    idx.index_kpool_compress_gate.shape[0],
+                    self.max_seq_len,
+                )
+
+    def step(self, cur_toks: torch.Tensor, active_slots: list[int] | None = None) -> torch.Tensor:
+        """Execute one full 4-layer graphed decode step for ``cur_toks: [B]`` -> ``logits [1, tile, V]``.
+
+        Supports both uniform-length batches (using per-offset KDA CUDA graphs) and
+        heterogeneous / partially-active continuous-batching slots (reusing all 6
+        static body CUDA graphs with varlen active-slot KDA and DSA).
+        """
         if not self._body_captured:
+            self._ensure_cache_buffers_for_capture()
             self._capture_body_graphs()
+
+        c0 = self.layer_caches[0]
+        B = self.batch_size
+        slots = list(range(B)) if active_slots is None else active_slots
+        kda_mode = "eager"
+        seg_bucket = BLOCK
+        any_commit = False
+        if len(slots) == B:
+            old0 = c0.lengths[0] % BLOCK
+            hs0 = c0.has_state[0]
+            if all((c0.lengths[b] % BLOCK) == old0 and c0.has_state[b] == hs0 for b in range(B)):
+                kda_mode = "uniform_mod"
+        if kda_mode == "eager" and slots and all(c0.has_state[b] for b in slots):
+            seg_bucket, any_commit = self._prepare_hetero_kda_meta(slots)
+            kda_mode = "hetero_graphed"
 
         self.dec_tokens[0, : self.batch_size].copy_(cur_toks)
         self._body_graphs["seg_0"].replay()
-        self._run_kda_core_graphed(0)
+        self._run_kda_core(0, active_slots, kda_mode=kda_mode, seg_bucket=seg_bucket, any_commit=any_commit)
         self._body_graphs["seg_1"].replay()
-        self._run_kda_core_graphed(1)
+        self._run_kda_core(1, active_slots, kda_mode=kda_mode, seg_bucket=seg_bucket, any_commit=any_commit)
         self._body_graphs["seg_2"].replay()
-        self._run_kda_core_graphed(2)
+        self._run_kda_core(2, active_slots, kda_mode=kda_mode, seg_bucket=seg_bucket, any_commit=any_commit)
         self._body_graphs["seg_3"].replay()
-        self._run_dsa_attend_eager(3)
+        self._run_dsa_attend_eager(3, active_slots)
         self._body_graphs["seg_4"].replay()
 
         out_m, bias_m = self.layers[3].mlp(self.moe_in)
@@ -473,37 +857,20 @@ class _GraphRolloutContext:
 
     def __enter__(self):
         assert not self.decoder.model.training
+        self.cache._active_slots = None
+        self.cache._active_slots_gpu = None
         self.decoder.prepare_rollout()
         for c in self.cache.kda_layers:
             c.layer.forward = c.forward
         for c in self.cache.dsa_layers:
             c.layer.forward = c.forward
-        if self.cache._mask_dummy and self.cache.batch_size < self.cache.tile:
-            B = self.cache.batch_size
-            tile = self.cache.tile
-            for ml in self.cache.moe_layers:
-                td = ml.token_dispatcher
-                orig_dp = td.dispatch_preprocess
-                orig_cp = td.combine_postprocess
-                self.cache._orig_routes.append((td, orig_dp, orig_cp))
-
-                def _sliced_dp(hidden_states, routing_map, probs, _orig=orig_dp, _c=self.cache, _B=B):
-                    if _c._in_decode and routing_map.shape[0] > _B:
-                        return _orig(hidden_states[:_B], routing_map[:_B], probs[:_B])
-                    return _orig(hidden_states, routing_map, probs)
-
-                def _padded_cp(hidden_states, _orig=orig_cp, _c=self.cache, _B=B, _tile=tile):
-                    out = _orig(hidden_states)
-                    if _c._in_decode and out.shape[0] == _B:
-                        return F.pad(out, (0, 0, 0, 0, 0, _tile - _B))
-                    return out
-
-                td.dispatch_preprocess = _sliced_dp
-                td.combine_postprocess = _padded_cp
+        self.cache._install_moe_mask_hooks()
         return self.cache
 
     def __exit__(self, *exc):
         self.cache._in_decode = False
+        self.cache._active_slots = None
+        self.cache._active_slots_gpu = None
         for c in self.cache.kda_layers:
             c.layer.forward = c.original
             c.mode = "off"

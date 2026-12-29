@@ -32,7 +32,8 @@ Layer 3 (Kernels):           kernels/{persistent_bwd, persistent_dsa, private_bw
 Layer 4 (Determinism):       determinism/{tiled, mhc_tiles, router_tiles, indexer_tiles,
                                           fixed_moe, fast_moe_pad, dynamic_rows, triton_pin,
                                           fla_autotune}.py
-Layer 5 (Rollout):           rollout/{backends, graph_decode, sampling, flex_rollout}.py
+Layer 5 (Rollout):           rollout/{backends, continuous, graph_decode, sampling,
+                                      flex_rollout}.py
                              rollout/cache/{dsa_cache, dsa_pools, compact_dsa, kda_cache,
                                             batched_cache, batched_cache_v2}.py
 Layer 6 (Training Lib):      training/{sparse_output, resp_logprob, step, prompts,
@@ -49,7 +50,7 @@ Key structural invariants:
   - `determinism/indexer_tiles.py` exposes pure tiling state (`get_active_tile()`, `tiled_fp32_linear`, `tiled_bf16_linear`) with zero dependency on `rollout/`; `rollout/cache/dsa_cache.project()` consults `indexer_tiles.get_active_tile()` directly, eliminating stale alias patching regardless of import order.
   - `determinism/tiled.py` owns `get_raw_forward(mod)` (re-exported by `training/sparse_output.py`), keeping `rollout/graph_decode.py` strictly below `training/`.
 - **Shared execution & audit primitives**:
-  - `rollout/backends.py` (`RolloutResult`, `decode_single_token_step`, `sample_single_sequence`, `rollout_sequential`, `rollout_batched`, `run_rollout`) and `training/step.py` (`TrainStepResult`, `make_single_batch`, `make_multi_batch`, `run_train_step`) are shared by both `training/trainer.py` and `bench/e2e.py`.
+  - `rollout/backends.py` (`RolloutResult`, `decode_single_token_step`, `sample_single_sequence`, `rollout_sequential`, `rollout_batched`, `run_rollout`, plus continuous-batching exports from `rollout/continuous.py`) and `training/step.py` (`TrainStepResult`, `make_single_batch`, `make_multi_batch`, `run_train_step` with uniform or per-sequence variable `resp_len`) are shared by both `training/trainer.py` and `bench/e2e.py`.
   - `audit/kl0.py` (`TrainingAuditObserver` with pre-validation and atomic rollback, `compare_logprobs`, `compare_logits`, `reduce_kl0_stats`, `merge_kl0_rep_stats`, `bits_diff`) unifies KL0 verification across training and E2E benchmarks.
 
 ## Patch Lifecycle & Presets
@@ -104,7 +105,13 @@ Key structural invariants:
    - Upstream FLA `l2norm_fwd_kernel` / `layer_norm_gated_fwd_kernel` (and their `_bwd_kernel` counterparts) include sequence-length bucket `NB = triton.cdiv(T, 65536)` in Triton autotuner keys, so decode (`NB=1`) and training (`NB>=3`) autotune independently. On a fresh empty Triton cache, tiny `NB=1` micro-benchmarks (~3 µs) can select a `>= 32 threads/row` config (`BT=8/w=8`, `BT=8/w=16`, `BT=16/w=16`), which changes FP32 `tl.sum(..., axis=1)` reduction order by 1 BF16 ULP relative to the `<= 16 threads/row` configs selected on `NB>=3` and propagates into strict KL0 mismatches (independent of graph vs. eager).
    - `fla_autotune.py` (`PIN_FLA_AUTOTUNE=1`, enabled by default) pins the 7 config-sensitive FLA `Autotuner` targets to a single canonical H200 config (`len(at.configs) == 1`) from the `<= 16 threads/row` reduction class, taking Triton's direct fast path and eliminating both in-process `self.cache` and cross-process disk `.autotune.json` races. This targets numerical consistency with historical H200 runs; current cold- and warm-cache verification covers same-run sampler/trainer sampled-token FP32 logprobs (`0 / 196,864` across `checked_reps=[0, 1]`), and step-by-step grad/param/Adam cross-auditing against historical `train-rows/floor` has not been re-run on this commit.
 
+9. **Slot-Based Continuous Batching (`rollout/continuous.py`, `rollout/graph_decode.py`, `rollout/cache/batched_cache_v2.py`)**
+   - Reuses the 6 static body CUDA graphs (`seg_0..seg_5`) at fixed slot capacity `B_local <= 128` while admitting requests with heterogeneous prompt lengths, staggered response budgets, and dynamic EOS early stopping as slots free up.
+   - **3-tier KDA dispatch**: (1) `uniform_mod` reuses the exact `seg_len` KDA graph whenever all `B_local` slots are active and share `L % 64` and `has_state` (even with different total lengths); (2) bucketed causal graphed hetero KDA (`seg_bucket in {16, 32, 48, 64}`, `any_commit in {False, True}`) executes heterogeneous lengths inside a single CUDA graph while skipping final-state writeback on non-commit steps; (3) 4-way `(commit, has_state)` eager fallback handles `<64`-token prompts before their first chunk commit.
+   - **Heterogeneous DSA & zero-stall pipelining**: `BatchedDualRolloutV2` and `PiecewiseGraphDecoder` scatter active-slot KV/index projections into preallocated buffers (`pos_buf[inactive] = 1`), stage small host metadata through a depth-16 pinned ring (`_PinnedRing`) guarded by per-slot CUDA events, and synchronize EP4 `[need_prefill, active_slots]` lockstep rounds over a cached CPU Gloo group (`_get_cpu_sync_group`, NCCL fallback) so cross-rank coordination does not stall the CUDA stream.
+   - **Variable-length training**: `make_multi_batch` and `run_train_step` (`training/step.py`) accept per-sequence `resp_len` lists so completed continuous-batching sequences train and verify strict KL0 directly without padding responses to a uniform maximum length.
+
 ## Known Architectural Assumptions
 
-- `PiecewiseGraphDecoder` (`rollout/graph_decode.py`) currently expects the verified 4-layer GLM-5.3-Flash layout (3 KDA layers + 1 DSA/MoE layer, `assert len(self.layers) == 4`) and fixed `B_local <= tile` (`tile=128`) synchronous decode batches.
-- Generalizing piecewise graph segmentation to 45-layer checkpoints and dynamic continuous-batching EOS handling are planned follow-ups.
+- `PiecewiseGraphDecoder` (`rollout/graph_decode.py`) currently expects the verified 4-layer GLM-5.3-Flash layout (3 KDA layers + 1 DSA/MoE layer, `assert len(self.layers) == 4`) and slot capacity `B_local <= tile` (`tile=128`).
+- Generalizing piecewise graph segmentation to 45-layer checkpoints remains a planned follow-up.

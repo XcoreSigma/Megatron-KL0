@@ -1,23 +1,27 @@
-"""P2 Optimized Batched Dual Cache (KDA + DSA) for Shared Megatron KL0.
+"""Batched Dual Cache V2 (KDA + DSA) for Shared Megatron KL0.
 
-Key P2 optimizations over ``batched_cache.py`` (v1), preserving strict 100% KL0 bit-exactness:
+Key optimizations over ``batched_cache.py`` (v1), preserving strict 100% KL0 bit-exactness:
 1. BatchedDsaLayerV2:
    - Pre-allocated contiguous ``[B, max_len, 1, 576]`` KV buffer, ``[B, max_len, D]`` ik/gates,
      and ``[B, max_pools, D]`` pool buffer (zero per-step reallocations or per-slot Python loops).
    - Single-launch Triton indexer score kernel (``fast_dsa.triton_indexer_scores``) + batched
      stable top-k selection.
-   - Single-launch batched TileLang ``sparse_mla_fwd`` across all B sequences.
+   - Single-launch batched TileLang ``sparse_mla_fwd`` across all B slots (including heterogeneous
+     lengths and partial active-slot subsets for continuous batching).
 2. BatchedKdaLayerV2:
    - Pre-allocated ``[B, 4, D]`` conv buffers, ``[B, BLOCK, H, Dh]`` pending buffers, and
      ``[B, H, Dh, Dh]`` recurrent state tensor (zero per-slot clones/cats/Python loops).
-   - Passes permanently cached ``cu_seqlens_cpu`` alongside ``cu_seqlens`` to ``chunk_kda``.
+   - Supports dynamic per-slot prefill/refill, ``clear_slot``, and 4-way ``(commit, has_state)``
+     grouped heterogeneous decode over arbitrary ``active_slots``.
 3. Optional MoE decode dummy-row masking (``MOE_MASK_DUMMY=1``):
-   - Runs exact 128-row router gating, then slices rows ``[:B]`` before EP4 All-to-All dispatch
-     and pads back after ``combine_postprocess`` so dummy zero rows are never communicated.
+   - Runs exact 128-row router gating, then dispatches only active rows (contiguous ``[:B]`` or
+     arbitrary ``active_slots``) through EP4 All-to-All and scatters back after
+     ``combine_postprocess`` so inactive/dummy rows are never communicated.
 """
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Sequence
 
 import torch
 from torch.nn import functional as F
@@ -49,6 +53,7 @@ class BatchedKdaLayerV2:
         self.batch_size = 0
         self.lengths: list[int] = []
         self.uniform_len: int | None = None
+        self.active_slots: list[int] | None = None
         self._alloc_done = False
         self.hist_in: dict[str, torch.Tensor] = {}
         self.hist_prev: dict[str, torch.Tensor] = {}
@@ -65,6 +70,7 @@ class BatchedKdaLayerV2:
         self.batch_size = batch_size
         self.lengths = [0] * batch_size
         self.uniform_len = None
+        self.active_slots = None
         self.mode = "off"
         self.slot_idx = 0
         self._alloc_done = False
@@ -74,6 +80,21 @@ class BatchedKdaLayerV2:
         self.state = None
         self.has_state = [False] * batch_size
         self.stats = dict(prefill=0, decode_steps=0, decode_tokens=0)
+
+    def clear_slot(self, b: int):
+        """Release logical state for slot ``b`` while preserving fixed-address GPU buffers."""
+        self.lengths[b] = 0
+        self.has_state[b] = False
+        self.uniform_len = None
+        if self._alloc_done:
+            for name in ("q", "k", "v"):
+                self.hist_prev[name][b].zero_()
+            self.pend_q[b].zero_()
+            self.pend_k[b].zero_()
+            self.pend_v[b].zero_()
+            self.pend_g[b].zero_()
+            self.pend_b[b].zero_()
+            self.state[b].zero_()
 
     def _ensure_buffers(self, dev, dtype):
         if self._alloc_done:
@@ -85,14 +106,14 @@ class BatchedKdaLayerV2:
             conv = getattr(self.layer, name + "_conv1d")
             w = conv.kernel_size[0]
             d_proj = getattr(self.layer, name + "_proj").out_features
-            self.hist_in[name] = torch.empty((B, w, d_proj), dtype=dtype, device=dev)
-            self.hist_prev[name] = torch.empty((B, w - 1, d_proj), dtype=dtype, device=dev)
-        self.pend_q = torch.empty((B, BLOCK, H, Dh), dtype=dtype, device=dev)
-        self.pend_k = torch.empty((B, BLOCK, H, Dh), dtype=dtype, device=dev)
-        self.pend_v = torch.empty((B, BLOCK, H, Dh), dtype=dtype, device=dev)
-        self.pend_g = torch.empty((B, BLOCK, H, Dh), dtype=dtype, device=dev)
-        self.pend_b = torch.empty((B, BLOCK, H), dtype=dtype, device=dev)
-        self.state = torch.empty((B, H, Dh, Dh), dtype=torch.float32, device=dev)
+            self.hist_in[name] = torch.zeros((B, w, d_proj), dtype=dtype, device=dev)
+            self.hist_prev[name] = torch.zeros((B, w - 1, d_proj), dtype=dtype, device=dev)
+        self.pend_q = torch.zeros((B, BLOCK, H, Dh), dtype=dtype, device=dev)
+        self.pend_k = torch.zeros((B, BLOCK, H, Dh), dtype=dtype, device=dev)
+        self.pend_v = torch.zeros((B, BLOCK, H, Dh), dtype=dtype, device=dev)
+        self.pend_g = torch.zeros((B, BLOCK, H, Dh), dtype=dtype, device=dev)
+        self.pend_b = torch.zeros((B, BLOCK, H), dtype=dtype, device=dev)
+        self.state = torch.zeros((B, H, Dh, Dh), dtype=torch.float32, device=dev)
         self._alloc_done = True
 
     def _prefill_slot(self, b: int, x_1lh: torch.Tensor, live: int):
@@ -106,7 +127,12 @@ class BatchedKdaLayerV2:
             raw = getattr(layer, name + "_proj")(x_1lh)[:, :live]
             conv = getattr(layer, name + "_conv1d")
             width = conv.kernel_size[0] - 1
-            self.hist_prev[name][b].copy_(raw[0, -width:])
+            if live >= width:
+                self.hist_prev[name][b].copy_(raw[0, -width:])
+            else:
+                self.hist_prev[name][b].zero_()
+                if live > 0:
+                    self.hist_prev[name][b, -live:].copy_(raw[0, :live])
             y, _ = conv(raw, cu_seqlens=cu)
             qkv.append(y[:, -live:].unflatten(-1, shape))
         gate = layer.f_b_proj(layer.f_a_proj(x_1lh))[:, :live].unflatten(-1, shape)
@@ -122,6 +148,9 @@ class BatchedKdaLayerV2:
             self.state[b].copy_(st_b[0])
             self.has_state[b] = True
             ys.append(y)
+        else:
+            # Always clear stale state flag when a short (<BLOCK) prompt refills a reused slot.
+            self.has_state[b] = False
         rem = live - complete
         if rem > 0:
             self.pend_q[b, :rem].copy_(qkv[0][0, complete:])
@@ -129,16 +158,36 @@ class BatchedKdaLayerV2:
             self.pend_v[b, :rem].copy_(qkv[2][0, complete:])
             self.pend_g[b, :rem].copy_(gate[0, complete:])
             self.pend_b[b, :rem].copy_(beta[0, complete:])
+            if rem < BLOCK:
+                self.pend_q[b, rem:].zero_()
+                self.pend_k[b, rem:].zero_()
+                self.pend_v[b, rem:].zero_()
+                self.pend_g[b, rem:].zero_()
+                self.pend_b[b, rem:].zero_()
             pend_tup = tuple(a[:, complete:].contiguous() for a in fields)
             y, _ = kda_core(layer, pend_tup, st_b, commit=False)
             ys.append(y)
+        else:
+            self.pend_q[b].zero_()
+            self.pend_k[b].zero_()
+            self.pend_v[b].zero_()
+            self.pend_g[b].zero_()
+            self.pend_b[b].zero_()
         self.lengths[b] = live
+        self.uniform_len = None
         self.stats["prefill"] += live
         out = ys[0] if len(ys) == 1 else torch.cat(ys, dim=1)
         return kda_finish(layer, x_1lh, out)
 
-    def _enter_decode(self):
-        if self.lengths and all(l == self.lengths[0] for l in self.lengths):
+    def _enter_decode(self, active_slots: Sequence[int] | None = None):
+        self.active_slots = list(active_slots) if active_slots is not None else None
+        full_active = self.active_slots is None or len(self.active_slots) == self.batch_size
+        if (
+            full_active
+            and self.lengths
+            and all(l == self.lengths[0] for l in self.lengths)
+            and all(hs == self.has_state[0] for hs in self.has_state)
+        ):
             self.uniform_len = self.lengths[0]
         else:
             self.uniform_len = None
@@ -209,6 +258,7 @@ class BatchedKdaLayerV2:
             for b in range(B):
                 self.has_state[b] = True
         self.uniform_len = L + 1
+        self.lengths = [L + 1] * B
         self.stats["decode_steps"] += 1
         self.stats["decode_tokens"] += B
         return kda_finish(layer, x_1th, out_b.unsqueeze(0))
@@ -220,6 +270,11 @@ class BatchedKdaLayerV2:
         H, Dh = layer.heads, layer.head_dim
         shape = (H, Dh)
         dev = x_1th.device
+        slots = list(range(B)) if self.active_slots is None else self.active_slots
+
+        if not slots:
+            self.stats["decode_steps"] += 1
+            return torch.zeros((B, 1, x_1th.shape[-1]), dtype=x_1th.dtype, device=dev)
 
         cu_conv = _uniform_cu(dev, B, 4)
         qkv_new = []
@@ -237,24 +292,25 @@ class BatchedKdaLayerV2:
         gate_b = layer.f_b_proj(layer.f_a_proj(x_1th))[0, :B].unflatten(-1, shape)
         beta_b = layer.b_proj(x_1th).sigmoid()[0, :B]
 
-        commit_ids, pend_ids = [], []
-        for b in range(B):
+        act_idx = torch.tensor(slots, dtype=torch.long, device=dev)
+        act_old = torch.tensor([self.lengths[b] % BLOCK for b in slots], dtype=torch.long, device=dev)
+        self.pend_q[act_idx, act_old] = qkv_new[0][act_idx]
+        self.pend_k[act_idx, act_old] = qkv_new[1][act_idx]
+        self.pend_v[act_idx, act_old] = qkv_new[2][act_idx]
+        self.pend_g[act_idx, act_old] = gate_b[act_idx]
+        self.pend_b[act_idx, act_old] = beta_b[act_idx]
+
+        # Partition active slots into up to 4 groups by (commit, has_state) so short (<BLOCK)
+        # and long (>=BLOCK) sequences can coexist safely inside the same batch.
+        groups: dict[tuple[bool, bool], list[int]] = {}
+        for b in slots:
             old = self.lengths[b] % BLOCK
-            self.pend_q[b, old].copy_(qkv_new[0][b])
-            self.pend_k[b, old].copy_(qkv_new[1][b])
-            self.pend_v[b, old].copy_(qkv_new[2][b])
-            self.pend_g[b, old].copy_(gate_b[b])
-            self.pend_b[b, old].copy_(beta_b[b])
-            if old + 1 == BLOCK:
-                commit_ids.append(b)
-            else:
-                pend_ids.append(b)
+            key = (old + 1 == BLOCK, bool(self.has_state[b]))
+            groups.setdefault(key, []).append(b)
 
-        out_b = torch.empty((B, H, Dh), dtype=qkv_new[0].dtype, device=dev)
+        out_b = torch.zeros((B, H, Dh), dtype=qkv_new[0].dtype, device=dev)
 
-        def _run(ids: list[int], commit: bool):
-            if not ids:
-                return
+        for (commit, grp_has_state), ids in groups.items():
             lens = [(self.lengths[b] % BLOCK) + 1 for b in ids]
             q_cat = torch.cat([self.pend_q[b, :l] for b, l in zip(ids, lens)], dim=0).unsqueeze(0).contiguous()
             k_cat = torch.cat([self.pend_k[b, :l] for b, l in zip(ids, lens)], dim=0).unsqueeze(0).contiguous()
@@ -266,7 +322,7 @@ class BatchedKdaLayerV2:
                 cu_list.append(cu_list[-1] + l)
             cu_cpu = torch.tensor(cu_list, dtype=torch.int32, device="cpu")
             cu_g = cu_cpu.to(dev)
-            init_st = self.state[ids].contiguous() if self.has_state[ids[0]] else None
+            init_st = self.state[ids].contiguous() if grp_has_state else None
             y_cat, final_st = attention.chunk_kda(
                 q_cat, k_cat, v_cat, g=g_cat, beta=b_cat,
                 A_log=layer.A_log, dt_bias=layer.dt_bias, lower_bound=layer.lower_bound,
@@ -274,17 +330,18 @@ class BatchedKdaLayerV2:
                 chunk_size=BLOCK, cu_seqlens=cu_g, cu_seqlens_cpu=cu_cpu,
                 initial_state=init_st, output_final_state=commit,
             )
-            for idx, b in enumerate(ids):
-                out_b[b] = y_cat[0, cu_list[idx + 1] - 1]
-                self.lengths[b] += 1
-                if commit:
-                    self.state[b].copy_(final_st[idx])
+            last_idx = torch.tensor([cu_list[k + 1] - 1 for k in range(len(ids))], dtype=torch.long, device=dev)
+            id_t = torch.tensor(ids, dtype=torch.long, device=dev)
+            out_b[id_t] = y_cat[0, last_idx]
+            if commit:
+                self.state[id_t] = final_st
+                for b in ids:
                     self.has_state[b] = True
+            for b in ids:
+                self.lengths[b] += 1
 
-        _run(commit_ids, True)
-        _run(pend_ids, False)
         self.stats["decode_steps"] += 1
-        self.stats["decode_tokens"] += B
+        self.stats["decode_tokens"] += len(slots)
         return kda_finish(layer, x_1th, out_b.unsqueeze(0))
 
     def forward(self, hidden_states, packed_seq_params=None, **kw):
@@ -317,6 +374,7 @@ class BatchedDsaLayerV2:
         self.batch_size = 0
         self.lengths: list[int] = []
         self.uniform_len: int | None = None
+        self.active_slots: list[int] | None = None
         self._alloc_done = False
         self.kv_buf: torch.Tensor | None = None
         self.ik_buf: torch.Tensor | None = None
@@ -333,12 +391,18 @@ class BatchedDsaLayerV2:
         self.batch_size = batch_size
         self.lengths = [0] * batch_size
         self.uniform_len = None
+        self.active_slots = None
         self.mode = "off"
         self.slot_idx = 0
         self._alloc_done = False
         self.kv_buf = self.ik_buf = self.gates_buf = self.pool_buf = None
         self.pos_buf = self._attn_out = None
         self.stats = dict(prefill=0, decode_steps=0, decode_tokens=0)
+
+    def clear_slot(self, b: int):
+        """Release logical state for slot ``b`` while preserving fixed-address GPU buffers."""
+        self.lengths[b] = 0
+        self.uniform_len = None
 
     def _ensure_buffers(self, dev, dtype, kv_dim: int, ik_dim: int, gate_dim: int, cap: int):
         from slime_plugins.models.glm5.ops.tilelang_sparse_mla_fwd import sparse_mla_fwd
@@ -352,10 +416,11 @@ class BatchedDsaLayerV2:
             B = self.batch_size
             self.max_seq_len = max_len
             self.kv_buf = torch.empty((B, max_len, 1, kv_dim), dtype=dtype, device=dev)
+            self.kv_buf[:, :1].zero_()
             self.ik_buf = torch.empty((B, max_len, ik_dim), dtype=dtype, device=dev)
             self.gates_buf = torch.empty((B, max_len, gate_dim), dtype=dtype, device=dev)
-            self.pool_buf = torch.empty((B, max_pools, ik_dim), dtype=dtype, device=dev)
-            self.pos_buf = torch.empty((B,), dtype=torch.long, device=dev)
+            self.pool_buf = torch.zeros((B, max_pools, ik_dim), dtype=dtype, device=dev)
+            self.pos_buf = torch.ones((B,), dtype=torch.long, device=dev)
             self._attn_out = torch.zeros(
                 (self.tile, self.layer.heads, self.layer.kv_rank), dtype=dtype, device=dev
             )
@@ -379,12 +444,14 @@ class BatchedDsaLayerV2:
                 new_t = old_t.new_empty(shape)
                 new_t[:, :old_len].copy_(old_t)
                 setattr(self, attr, new_t)
-            new_p = self.pool_buf.new_empty((B, max_pools, ik_dim))
+            new_p = self.pool_buf.new_zeros((B, max_pools, ik_dim))
             new_p[:, :old_pools].copy_(self.pool_buf)
             self.pool_buf = new_p
 
-    def _enter_decode(self):
-        if self.lengths and all(l == self.lengths[0] for l in self.lengths):
+    def _enter_decode(self, active_slots: Sequence[int] | None = None):
+        self.active_slots = list(active_slots) if active_slots is not None else None
+        full_active = self.active_slots is None or len(self.active_slots) == self.batch_size
+        if full_active and self.lengths and all(l == self.lengths[0] for l in self.lengths):
             self.uniform_len = self.lengths[0]
         else:
             self.uniform_len = None
@@ -405,7 +472,7 @@ class BatchedDsaLayerV2:
             p["kv"] = F.pad(p["kv"][:, None], (0, 64))
             out, _ = dsa_cache.attend(self.layer, p, wv, cu, 0, len(x), len(x))
 
-            cap = max(len(x), end + 1536)
+            cap = max(self.max_seq_len, end + self.tile) if self._alloc_done else max(len(x), end + 1536)
             self._ensure_buffers(
                 x.device, p["kv"].dtype, p["kv"].shape[-1], p["ik"].shape[-1], p["gates"].shape[-1], cap
             )
@@ -419,17 +486,25 @@ class BatchedDsaLayerV2:
                 w_p = (gates + ape_f).softmax(1)
                 self.pool_buf[b, :count].copy_((keys.float() * w_p).sum(1).to(keys.dtype))
             self.lengths[b] = end
+            self.uniform_len = None
             self.stats["prefill"] += end
             return out.unsqueeze(1), None
 
         elif self.mode == "decode":
             B = self.batch_size
             assert len(x) == self.tile and B <= self.tile
+            slots = list(range(B)) if self.active_slots is None else self.active_slots
+            if not slots:
+                if self._attn_out is not None:
+                    self._attn_out.zero_()
+                self.stats["decode_steps"] += 1
+                return torch.zeros((self.tile, 1, x.shape[-1]), dtype=x.dtype, device=x.device), None
+
             p_all, wv = dsa_cache.project(self.layer, x, score_rows=None)
             kv_new = F.pad(p_all["kv"][:B, None], (0, 64))
             q_new = F.pad(p_all["q"][:B], (0, 64)).unsqueeze(1).contiguous()
 
-            if self.uniform_len is not None:
+            if self.uniform_len is not None and len(slots) == B:
                 L = self.uniform_len
                 end = L + 1
                 if end > self.max_seq_len:
@@ -461,29 +536,38 @@ class BatchedDsaLayerV2:
                 ob, _ = self._mla_kernel(q_new, self.kv_buf, ix.unsqueeze(1).contiguous())
                 self._attn_out[:B].copy_(ob[:, 0])
                 self.uniform_len = end
+                self.lengths = [end] * B
             else:
-                max_end = max(self.lengths) + 1
+                max_end = max(self.lengths[b] for b in slots) + 1
                 if max_end > self.max_seq_len:
                     self._ensure_buffers(
                         x.device, kv_new.dtype, kv_new.shape[-1],
                         p_all["ik"].shape[-1], p_all["gates"].shape[-1], max_end + 1024
                     )
-                max_count = max_end // pool_size
-                for b in range(B):
-                    L = self.lengths[b]
-                    end = L + 1
-                    self.kv_buf[b, L, 0].copy_(kv_new[b, 0])
-                    self.ik_buf[b, L].copy_(p_all["ik"][b])
-                    self.gates_buf[b, L].copy_(p_all["gates"][b])
-                    if end % pool_size == 0:
-                        g_idx = end // pool_size - 1
-                        span = slice(g_idx * pool_size, end)
-                        keys = self.ik_buf[b, span]
-                        gates = self.gates_buf[b, span].float()
-                        w_p = (gates + ape_f).softmax(0)
-                        self.pool_buf[b, g_idx].copy_((keys.float() * w_p).sum(0).to(keys.dtype))
+                act_idx = torch.tensor(slots, dtype=torch.long, device=x.device)
+                act_L = torch.tensor([self.lengths[b] for b in slots], dtype=torch.long, device=x.device)
+                self.kv_buf[act_idx, act_L, 0] = kv_new[act_idx, 0]
+                self.ik_buf[act_idx, act_L] = p_all["ik"][act_idx]
+                self.gates_buf[act_idx, act_L] = p_all["gates"][act_idx]
+
+                pool_updates = []
+                for b in slots:
+                    end = self.lengths[b] + 1
                     self.lengths[b] = end
-                self.pos_buf.copy_(torch.tensor(self.lengths, dtype=torch.long, device=x.device))
+                    if end % pool_size == 0:
+                        pool_updates.append((b, end))
+                for b, end in pool_updates:
+                    g_idx = end // pool_size - 1
+                    span = slice(g_idx * pool_size, end)
+                    keys = self.ik_buf[b, span]
+                    gates = self.gates_buf[b, span].float()
+                    w_p = (gates + ape_f).softmax(0)
+                    self.pool_buf[b, g_idx].copy_((keys.float() * w_p).sum(0).to(keys.dtype))
+
+                active_set = set(slots)
+                pos_list = [self.lengths[b] if b in active_set else 1 for b in range(B)]
+                self.pos_buf.copy_(torch.tensor(pos_list, dtype=torch.long, device=x.device))
+                max_count = max_end // pool_size
                 if max_count:
                     scores = triton_indexer_scores(
                         p_all["iq"][:B, None], self.pool_buf, p_all["weights"][:B, None], max_count
@@ -492,20 +576,24 @@ class BatchedDsaLayerV2:
                     scores = torch.empty((B, 0), dtype=torch.float32, device=x.device)
                 ix = select_indices_from_scores(scores, self.pos_buf, pool_size, topk)
                 ob, _ = self._mla_kernel(q_new, self.kv_buf, ix.unsqueeze(1).contiguous())
-                self._attn_out[:B].copy_(ob[:, 0])
+                if len(slots) < B:
+                    self._attn_out.zero_()
+                    self._attn_out[act_idx] = ob[act_idx, 0]
+                else:
+                    self._attn_out[:B].copy_(ob[:, 0])
 
             value = torch.bmm(self._attn_out.transpose(0, 1), wv.transpose(1, 2)).transpose(0, 1)
             out_b = self.layer.o_proj(value.flatten(1))[:B]
             out = out_b if B == self.tile else F.pad(out_b, (0, 0, 0, self.tile - B))
             self.stats["decode_steps"] += 1
-            self.stats["decode_tokens"] += B
+            self.stats["decode_tokens"] += len(slots)
             return out.unsqueeze(1), None
 
         return self.original(hidden_states, packed_seq_params=packed_seq_params, **kw)
 
 
 class BatchedDualRolloutV2:
-    """P2 context manager coordinating zero-alloc KDA + batched DSA + optional MoE dummy masking."""
+    """Context manager coordinating zero-alloc KDA + batched DSA + optional MoE dummy masking."""
 
     def __init__(self, model, batch_size: int, tile: int = 128, max_seq_len: int = 4096, *, mask_dummy: bool | None = None):
         assert 1 <= batch_size <= tile
@@ -525,7 +613,24 @@ class BatchedDualRolloutV2:
         self._orig_routes = []
         self._mask_dummy = parse_bool_env("MOE_MASK_DUMMY", False) if mask_dummy is None else mask_dummy
         self._in_decode = False
+        self._active_slots: list[int] | None = None
+        self._active_slots_gpu: torch.Tensor | None = None
         assert len(self.kda_layers) >= 1 and len(self.dsa_layers) >= 1
+
+    def set_idle(self):
+        """Bypass cache mutation during EP4 lockstep dummy forwards when a rank has no prefill work."""
+        self._in_decode = False
+        for c in self.kda_layers:
+            c.mode = "idle"
+        for c in self.dsa_layers:
+            c.mode = "idle"
+
+    def clear_slot(self, slot_idx: int):
+        """Clear logical cache state for ``slot_idx`` across all KDA and DSA layers."""
+        for c in self.kda_layers:
+            c.clear_slot(slot_idx)
+        for c in self.dsa_layers:
+            c.clear_slot(slot_idx)
 
     def set_prefill(self, slot_idx: int):
         self._in_decode = False
@@ -536,49 +641,91 @@ class BatchedDualRolloutV2:
             c.mode = "prefill"
             c.slot_idx = slot_idx
 
-    def set_decode(self):
+    def set_decode(self, active_slots: Sequence[int] | None = None):
         self._in_decode = True
+        norm_slots = list(active_slots) if active_slots is not None else None
+        if norm_slots != self._active_slots:
+            self._active_slots = norm_slots
+            self._active_slots_gpu = None
         for c in self.kda_layers:
             c.mode = "decode"
-            c._enter_decode()
+            c._enter_decode(norm_slots)
         for c in self.dsa_layers:
             c.mode = "decode"
-            c._enter_decode()
+            c._enter_decode(norm_slots)
+
+    def _get_active_idx_gpu(self, device) -> torch.Tensor:
+        slots = self._active_slots
+        if self._active_slots_gpu is None or self._active_slots_gpu.device != device:
+            idx_list = slots if slots else [0]
+            self._active_slots_gpu = torch.tensor(idx_list, dtype=torch.long, device=device)
+        return self._active_slots_gpu
+
+    def _install_moe_mask_hooks(self):
+        if not self._mask_dummy:
+            return
+        B = self.batch_size
+        tile = self.tile
+        for ml in self.moe_layers:
+            td = ml.token_dispatcher
+            orig_dp = td.dispatch_preprocess
+            orig_cp = td.combine_postprocess
+            self._orig_routes.append((td, orig_dp, orig_cp))
+
+            def _sliced_dp(hidden_states, routing_map, probs, _orig=orig_dp, _self=self, _B=B):
+                if not _self._in_decode:
+                    return _orig(hidden_states, routing_map, probs)
+                slots = _self._active_slots
+                if slots is None:
+                    if routing_map.shape[0] > _B:
+                        return _orig(hidden_states[:_B], routing_map[:_B], probs[:_B])
+                    return _orig(hidden_states, routing_map, probs)
+                if len(slots) == routing_map.shape[0]:
+                    return _orig(hidden_states, routing_map, probs)
+                idx = _self._get_active_idx_gpu(hidden_states.device)
+                return _orig(
+                    hidden_states.index_select(0, idx),
+                    routing_map.index_select(0, idx),
+                    probs.index_select(0, idx),
+                )
+
+            def _padded_cp(hidden_states, _orig=orig_cp, _self=self, _B=B, _tile=tile):
+                out = _orig(hidden_states)
+                if not _self._in_decode:
+                    return out
+                slots = _self._active_slots
+                if slots is None:
+                    if out.shape[0] == _B and _B < _tile:
+                        return F.pad(out, (0, 0, 0, 0, 0, _tile - _B))
+                    return out
+                if len(slots) == _tile:
+                    return out
+                full = out.new_zeros((_tile, *out.shape[1:]))
+                if slots:
+                    idx = _self._get_active_idx_gpu(out.device)
+                    full.index_copy_(0, idx, out)
+                return full
+
+            td.dispatch_preprocess = _sliced_dp
+            td.combine_postprocess = _padded_cp
 
     def __enter__(self):
         assert not self.model.training
+        self._active_slots = None
+        self._active_slots_gpu = None
         for c in self.kda_layers:
             c.reset(self.batch_size)
             c.layer.forward = c.forward
         for c in self.dsa_layers:
             c.reset(self.batch_size, self.max_seq_len)
             c.layer.forward = c.forward
-        if self._mask_dummy and self.batch_size < self.tile:
-            B = self.batch_size
-            tile = self.tile
-            for ml in self.moe_layers:
-                td = ml.token_dispatcher
-                orig_dp = td.dispatch_preprocess
-                orig_cp = td.combine_postprocess
-                self._orig_routes.append((td, orig_dp, orig_cp))
-
-                def _sliced_dp(hidden_states, routing_map, probs, _orig=orig_dp, _self=self, _B=B):
-                    if _self._in_decode and routing_map.shape[0] > _B:
-                        return _orig(hidden_states[:_B], routing_map[:_B], probs[:_B])
-                    return _orig(hidden_states, routing_map, probs)
-
-                def _padded_cp(hidden_states, _orig=orig_cp, _self=self, _B=B, _tile=tile):
-                    out = _orig(hidden_states)
-                    if _self._in_decode and out.shape[0] == _B:
-                        return F.pad(out, (0, 0, 0, 0, 0, _tile - _B))
-                    return out
-
-                td.dispatch_preprocess = _sliced_dp
-                td.combine_postprocess = _padded_cp
+        self._install_moe_mask_hooks()
         return self
 
     def __exit__(self, *exc):
         self._in_decode = False
+        self._active_slots = None
+        self._active_slots_gpu = None
         for c in self.kda_layers:
             c.layer.forward = c.original
             c.reset(0)

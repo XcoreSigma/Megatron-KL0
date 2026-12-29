@@ -2,7 +2,7 @@
 
 **Bit-exact rollout and deterministic training for Megatron-LM**
 
-Megatron-KL0 shares weights between rollout and training to keep sampled-token log probabilities bit-exact. It supports **GLM-5.3-Flash** (KDA + DSA + MoE) on H200 with dual-cache decoding and piecewise CUDA graphs.
+Megatron-KL0 shares weights between rollout and training to keep sampled-token log probabilities bit-exact. It supports **GLM-5.3-Flash** (KDA + DSA + MoE) on H200 with dual-cache decoding, piecewise CUDA graphs, and slot-based continuous batching.
 
 The Python package applies patches at runtime and leaves the Megatron-LM, `slime`, FLA, and TileLang source trees unchanged. See the [architecture notes](docs/ARCHITECTURE.md) for details.
 
@@ -18,6 +18,7 @@ We tested a four-layer GLM-5.3-Flash model with real BF16 weights on four H200 G
 | Training speed | Computing log probabilities and projecting logits only for the response cut median step time from **2,472 ms to 392 ms** for 16-token responses. | [Training benchmarks](docs/reports/train_accel.md) |
 | Rollout and training time | With 64 responses of 512 tokens each, a step took **9.90 s** with piecewise CUDA graphs and **11.67 s** with deterministic SGLang 0.5.21 plus Megatron training. The SGLang estimate excludes weight synchronization. | [End-to-end comparison](docs/reports/e2e_bench.md) |
 | Throughput | With 512 responses of 512 tokens each, rollout reached **16,571 tokens/s**. Including training, throughput was **4,776 tokens/s** with 62.77 GiB peak GPU memory. | [Batch scaling](docs/reports/e2e_bench.md) |
+| Continuous batching | On heavy-tailed 128-request workloads (budgets 64–512 tokens), slot-based continuous batching with piecewise CUDA graphs sped up rollout by **1.29×–1.89×** vs. static waves at identical slot memory (55.80–56.06 GiB) with **0 bit diffs** across all **181,134** checked log probabilities (including post-update steps, heterogeneous prompts, and EOS early stopping). | [Architecture notes](docs/ARCHITECTURE.md) |
 
 In a separate [single-GPU sparse attention benchmark](docs/reports/dsa_persistent_bwd.md) with 4,096 synthetic tokens, the deterministic backward kernel took **25.55 ms** compared with **51.86 ms** for the native atomic kernel.
 
@@ -65,6 +66,15 @@ HF_CHECKPOINT=/path/to/GLM-5.3-Flash-4layers \
 PROMPT_DATA=/path/to/prompts.jsonl \
 RUN_DIR=/local/e2e-graph-run \
 ROLLOUT_BACKEND=piecewise_graph CASES=16:4,512:4,512:64 REPEATS=1 CHECK_KL0=1 \
+bash scripts/run_e2e.sh
+
+# Continuous batching with dynamic slot refill, heterogeneous budgets, and EOS stopping
+GPUS=4,5,6,7 PORT=39745 \
+HF_CHECKPOINT=/path/to/GLM-5.3-Flash-4layers \
+PROMPT_DATA=/path/to/prompts.jsonl \
+RUN_DIR=/local/e2e-cb-run \
+CONTINUOUS_BATCH=1 SLOT_CAPACITY=32 RESP_BUDGETS=64,64,64,64,64,64,128,512 \
+ROLLOUT_BACKEND=piecewise_graph CASES=512:128 REPEATS=3 CHECK_KL0=1 \
 bash scripts/run_e2e.sh
 
 # Batched decoding without CUDA graphs

@@ -54,25 +54,36 @@ def make_single_batch(
 
 def make_multi_batch(
     token_list: Sequence[Any],
-    count: int,
+    count: int | Sequence[int],
     *,
     rank: int = 0,
     advantage: float | None = None,
     fixed_advantages: Sequence[float] = DEFAULT_FIXED_ADVANTAGES,
     device: Any = "cuda",
 ) -> dict[str, Any]:
-    """Build a multi-sequence batch dictionary for slime/Megatron training."""
+    """Build a multi-sequence batch dictionary for slime/Megatron training.
+
+    ``count`` may be a single ``int`` (shared response length) or a per-sequence
+    ``Sequence[int]`` of response lengths (e.g., from variable-length / continuous-batching
+    rollouts).
+    """
     import torch
 
     adv_val = _resolve_advantage(rank, advantage, fixed_advantages)
     tokens_seq = list(token_list)
+    if isinstance(count, int):
+        counts = [count for _ in tokens_seq]
+    else:
+        counts = [int(c) for c in count]
+        if len(counts) != len(tokens_seq):
+            raise ValueError(f"response_lengths count ({len(counts)}) != token_list length ({len(tokens_seq)})")
     return dict(
         tokens=tokens_seq,
         total_lengths=[int(t.numel()) if hasattr(t, "numel") else len(t) for t in tokens_seq],
-        response_lengths=[count for _ in tokens_seq],
-        loss_masks=[torch.ones(count, device=device, dtype=torch.int) for _ in tokens_seq],
-        advantages=[torch.full((count,), adv_val, device=device) for _ in tokens_seq],
-        rollout_mask_sums=[count for _ in tokens_seq],
+        response_lengths=counts,
+        loss_masks=[torch.ones(c, device=device, dtype=torch.int) for c in counts],
+        advantages=[torch.full((c,), adv_val, device=device) for c in counts],
+        rollout_mask_sums=counts,
     )
 
 
@@ -80,7 +91,7 @@ def run_train_step(
     ctx: RuntimeContext,
     step_idx: int,
     seqs: Sequence[Any],
-    resp_len: int,
+    resp_len: int | Sequence[int],
     *,
     b_global: int | None = None,
     advantage: float | None = None,
@@ -101,9 +112,10 @@ def run_train_step(
 
     t0 = time.perf_counter()
     if b_local == 1:
+        single_resp = resp_len if isinstance(resp_len, int) else int(resp_len[0])
         batch = make_single_batch(
             seq_list[0],
-            resp_len,
+            single_resp,
             rank=ctx.rank,
             advantage=advantage,
             fixed_advantages=fixed_advantages,
