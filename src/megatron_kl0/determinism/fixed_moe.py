@@ -18,15 +18,22 @@ stats: list[tuple[bool, list[int], list[int]]] = []
 
 
 def compute_padded_sizes(counts: Sequence[int], mode: str, capacity: int) -> list[int]:
-    """Compute per-expert padded row counts without dropping tokens."""
+    """Compute per-expert padded row counts without dropping tokens.
+
+    ``capacity`` only bounds fixed-cap modes (``"fixed"`` and ``"cap512"``); dynamic
+    128-row-multiple modes (``"active"``, ``"floor"``, ``"bucket"``) and ``"native"``
+    scale cleanly to EP8/EP16+ where hot experts legitimately receive >2048 tokens.
+    """
     counts_list = list(counts)
-    if counts_list and max(counts_list) > capacity:
-        raise AssertionError(f"Expert token count exceeded capacity: {(counts_list, capacity)}")
     if mode == "native":
         return counts_list
     if mode == "fixed":
+        if counts_list and max(counts_list) > capacity:
+            raise AssertionError(f"Expert token count exceeded capacity: {(counts_list, capacity)}")
         return [capacity] * len(counts_list)
     if mode == "cap512":
+        if counts_list and max(counts_list) > capacity:
+            raise AssertionError(f"Expert token count exceeded capacity: {(counts_list, capacity)}")
         return [512 if (counts_list and max(counts_list) <= 512) else capacity] * len(counts_list)
     if mode in ("active", "floor"):
         return [max(256 if mode == "floor" and x else 0, (x + 127) // 128 * 128) for x in counts_list]
@@ -82,7 +89,6 @@ def install(model, capacity: int, *, train_mode: str = "floor", eval_mode: str =
 
     def padded(self, permuted_local_hidden_states, tokens_per_expert, permuted_probs, *args, **kwargs):
         counts = tokens_per_expert.tolist()
-        assert max(counts) <= capacity, (counts, capacity)
         mode = os.getenv("TRAIN_PAD", train_mode) if self.training else os.getenv("MOE_PAD", eval_mode)
         row_stats = parse_bool_env("ROW_STATS", False)
         if mode == "native":
