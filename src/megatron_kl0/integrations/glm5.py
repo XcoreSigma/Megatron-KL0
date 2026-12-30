@@ -1,6 +1,7 @@
 """GLM-5 / GLM-5.3-Flash upstream model and operator adapters."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Callable
 
 
@@ -43,6 +44,25 @@ def unwrap_gpt_model(model: Any) -> Any:
             cur = cur.language_model
         else:
             return cur
+
+
+def graph_layout(layers: Sequence[Any], attention_module: Any) -> tuple[bool, ...]:
+    """Validate the 4-layer GLM-5.3-Flash graph-decode schedule before allocating CUDA graphs.
+
+    The static piecewise graph segments implement three dense KDA blocks (layers 0-2)
+    followed by one DSA + routed MoE block (layer 3).
+    """
+    if len(layers) != 4:
+        raise ValueError("GLM-5.3-Flash graph decode requires exactly four layers")
+    kda = tuple(isinstance(layer.self_attention, attention_module.KimiDeltaAttention) for layer in layers)
+    if kda != (True, True, True, False) or not isinstance(
+        layers[3].self_attention, attention_module.NopeDSAttention
+    ):
+        raise ValueError("graph decode requires KDA, KDA, KDA, DSA in that order")
+    routed = tuple(hasattr(layer.mlp, "router") for layer in layers)
+    if routed != (False, False, False, True):
+        raise ValueError("graph decode requires dense MLPs on layers 0–2 and MoE on layer 3")
+    return kda
 
 
 def iter_dsa_layers(model: Any) -> list[tuple[str, Any]]:

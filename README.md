@@ -32,7 +32,7 @@ cd Megatron-KL0
 python3 -m pip install -e .
 ```
 
-The distribution is `megatron-kl0` and the Python package is `megatron_kl0`.
+The distribution is `megatron-kl0` (`0.2.0`) and the Python package is `megatron_kl0`. All top-level public API symbols (`KL0Config`, `RuntimeContext`, `KL0Engine`, `RolloutRequest`, `make_request_seed`, `reset_cpu_sync_group`) are importable on CPU with zero third-party dependencies.
 
 ### Run the CPU tests
 
@@ -40,9 +40,37 @@ The distribution is `megatron-kl0` and the Python package is `megatron_kl0`.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-### Use an existing Megatron model
+### Use the `KL0Engine` API (`megatron-kl0 0.2.0`)
 
-After initializing `model`, wrap rollout and training in a context manager. It restores the original functions when the block exits.
+`KL0Engine(ctx, config)` is the stable single-framework Megatron KL0 engine boundary. Construction has no side effects; `open()` installs patches and returns `InstallReport`; `close()` is idempotent; `generate(...)` and `generate_continuous(...)` dispatch via `config.rollout_backend` while preserving `model.training`. Higher-level policy weight versioning, taint handling, and collective pre-flight coordination belong to the application layer.
+
+```python
+from megatron_kl0 import (
+    KL0Config,
+    KL0Engine,
+    RolloutRequest,
+    RuntimeContext,
+    make_request_seed,
+    reset_cpu_sync_group,
+)
+
+cfg = KL0Config.from_env()
+engine = KL0Engine(ctx, cfg)
+report = engine.open()
+try:
+    fixed = engine.generate(prompts, max_new_tokens=16, seed=42)
+    reqs = [
+        RolloutRequest(request_id=i, prompt=tuple(p), max_new_tokens=64, seed=make_request_seed(42, 0, i))
+        for i, p in enumerate(prompts)
+    ]
+    cont = engine.generate_continuous(reqs, slot_capacity=len(reqs), per_request_rng=True)
+finally:
+    engine.close()
+```
+
+### Use an existing Megatron model directly
+
+After initializing `model`, you can also wrap rollout and training directly with `install_kl0`. It restores the original functions when the block exits.
 
 ```python
 from megatron_kl0 import KL0Config, install_kl0

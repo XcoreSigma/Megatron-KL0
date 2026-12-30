@@ -31,9 +31,10 @@ LAYER_RANK: dict[str, int] = {
     "rollout": 5,
     "training": 6,
     "installer": 7,
-    "__init__": 8,
+    "engine": 8,
     "bench": 8,
-    "cli": 9,
+    "__init__": 9,
+    "cli": 10,
 }
 
 ALLOWED_LAYER_DEPS: dict[str, set[str]] = {
@@ -56,7 +57,15 @@ ALLOWED_LAYER_DEPS: dict[str, set[str]] = {
         "training",
         "installer",
     },
-    "__init__": {"config", "installer", "patch_registry"},
+    "engine": {
+        "config",
+        "patch_registry",
+        "integrations",
+        "rollout",
+        "installer",
+        "engine",
+    },
+    "__init__": {"config", "patch_registry", "integrations", "rollout", "installer", "engine"},
     "bench": {
         "config",
         "patch_registry",

@@ -39,12 +39,14 @@ Layer 5 (Rollout):           rollout/{backends, continuous, graph_decode, sampli
 Layer 6 (Training Lib):      training/{sparse_output, resp_logprob, step, prompts,
                                        online_grpo, checkpoint, runtime}.py
 Layer 7 (Installer):         installer.py
-Layer 8 (Facade & Bench):    __init__.py, bench/{timing, analyze_kl0, timeline}.py
-Layer 9 (CLI Orchestration): training/trainer.py, bench/e2e.py
+Layer 8 (Engine & Bench):    engine.py, bench/{timing, analyze_kl0, timeline}.py
+Layer 9 (Facade):            __init__.py
+Layer 10 (CLI Orchestration): training/trainer.py, bench/e2e.py
 ```
 
 Key structural invariants:
-- **Strict CLI orchestration boundary**: Top-level CLI entrypoints (`training/trainer.py`, `bench/e2e.py`) form Layer 9 and may orchestrate `installer` and `bench` utilities; no module in Layers 0–8 may import Layer 9.
+- **Public engine boundary (`engine.py`, `megatron-kl0 0.2.0`)**: `KL0Engine(ctx, config)` is side-effect-free on construction, returns `InstallReport` from `open()`, supports idempotent `close()` (checking `report.uninstalled` and retaining the handle if rollback raises), and dispatches `generate(...)` / `generate_continuous(...)` through `config.rollout_backend` while restoring `model.training`. Application-layer concerns (weight version tracking, session taint, collective pre-flight barriers) stay outside `megatron_kl0`, and `megatron_kl0` never depends on `slime_kl0`.
+- **Strict CLI orchestration boundary**: Top-level CLI entrypoints (`training/trainer.py`, `bench/e2e.py`) form Layer 10 and may orchestrate `installer` and `bench` utilities; no module in Layers 0–9 may import Layer 10.
 - **Zero upward monkey-patching**:
   - `kernels/{fast_dsa, sparse_order}.py` patch only upstream `attention.pooled_indexer_topk`; `rollout/cache/dsa_cache.py` delegates dynamically via `integrations/glm5.get_pooled_indexer_topk()`.
   - `determinism/indexer_tiles.py` exposes pure tiling state (`get_active_tile()`, `tiled_fp32_linear`, `tiled_bf16_linear`) with zero dependency on `rollout/`; `rollout/cache/dsa_cache.project()` consults `indexer_tiles.get_active_tile()` directly, eliminating stale alias patching regardless of import order.
@@ -101,9 +103,11 @@ Key structural invariants:
    - **KDA**: Commits FP32 recurrent state strictly at 64-token chunk boundaries (`IS_VARLEN=True`, `safe_gate=False`) and replays only the bounded incomplete tail (`<64` rows) with short-conv history.
    - **P2-b (`graph_decode.py`)**: Captures 6 static body CUDA graphs (separate `body_pool`) plus per-`(layer, seg_len, has_state)` KDA replay/commit graphs (separate `kda_pool`), keeping dynamic EP MoE all-to-all and DSA attention eager between graph segments. During `_capture_graph`, FLA's 4-slot `@tensor_cache` is temporarily disabled (`FLA_DISABLE_TENSOR_CACHE=True`) and `maxsize=None`-cached `cu_seqlens` / `cu_seqlens_cpu` / `chunk_indices` are passed explicitly so graph replays remain valid across `optimizer.step()` updates.
 
-8. **Cold-Cache FLA Triton Autotune Drift Across Sequence-Length Buckets (`determinism/fla_autotune.py`)**
-   - Upstream FLA `l2norm_fwd_kernel` / `layer_norm_gated_fwd_kernel` (and their `_bwd_kernel` counterparts) include sequence-length bucket `NB = triton.cdiv(T, 65536)` in Triton autotuner keys, so decode (`NB=1`) and training (`NB>=3`) autotune independently. On a fresh empty Triton cache, tiny `NB=1` micro-benchmarks (~3 µs) can select a `>= 32 threads/row` config (`BT=8/w=8`, `BT=8/w=16`, `BT=16/w=16`), which changes FP32 `tl.sum(..., axis=1)` reduction order by 1 BF16 ULP relative to the `<= 16 threads/row` configs selected on `NB>=3` and propagates into strict KL0 mismatches (independent of graph vs. eager).
-   - `fla_autotune.py` (`PIN_FLA_AUTOTUNE=1`, enabled by default) pins the 7 config-sensitive FLA `Autotuner` targets to a single canonical H200 config (`len(at.configs) == 1`) from the `<= 16 threads/row` reduction class, taking Triton's direct fast path and eliminating both in-process `self.cache` and cross-process disk `.autotune.json` races. This targets numerical consistency with historical H200 runs; current cold- and warm-cache verification covers same-run sampler/trainer sampled-token FP32 logprobs (`0 / 196,864` across `checked_reps=[0, 1]`), and step-by-step grad/param/Adam cross-auditing against historical `train-rows/floor` has not been re-run on this commit.
+8. **Cold-Cache FLA Triton Autotune Drift Across Sequence-Length Buckets & Backward Reductions (`determinism/fla_autotune.py`)**
+   - Upstream FLA `l2norm_fwd_kernel` / `layer_norm_gated_fwd_kernel` (and their `_bwd_kernel` counterparts) include sequence-length bucket `NB = triton.cdiv(T, 65536)` in Triton autotuner keys, where `>= 32 threads/row` configs change FP32 `tl.sum(..., axis=1)` reduction order by 1 BF16 ULP relative to `<= 16 threads/row` configs.
+   - Additionally, `causal_conv1d_bwd_kernel` has 10 FP32 reduction classes across `(BD, num_warps)` affecting `conv1d.weight` gradients, and `chunk_local_cumsum_vector_kernel` (`chunk_kda_bwd` reverse cumsum of `dg`) has 2 FP32 classes (`BS=32` vs `BS=64`) causing Step-0 KDA gate gradient divergence under independent cold Triton caches.
+   - `fla_autotune.py` (`PIN_FLA_AUTOTUNE=1`, enabled by default) pins all active FLA `l2norm`, `layer_norm_gated`, `causal_conv1d`, `chunk_local_cumsum`, and KDA/GLA Triton `Autotuner` targets to canonical H200 single-config fast paths (`len(at.configs) == 1`), eliminating `.autotune.json` disk/in-process races and cutting cold-cache Step-0 overhead.
+   - `audit/hashing.py` (`optimizer_param_map`, `resolve_optimizer_diff_keys`) and `training/trainer.py` (`{rank}-opt_map.json`) map every optimizer audit key (`idx.group.param`) to its model parameter name and DistributedOptimizer shard range for strict full-trajectory dual-run auditing.
 
 9. **Slot-Based Continuous Batching (`rollout/continuous.py`, `rollout/graph_decode.py`, `rollout/cache/batched_cache_v2.py`)**
    - Reuses the 6 static body CUDA graphs (`seg_0..seg_5`) at fixed slot capacity `B_local <= 128` while admitting requests with heterogeneous prompt lengths, staggered response budgets, and dynamic EOS early stopping as slots free up.
@@ -113,5 +117,5 @@ Key structural invariants:
 
 ## Known Architectural Assumptions
 
-- `PiecewiseGraphDecoder` (`rollout/graph_decode.py`) currently expects the verified 4-layer GLM-5.3-Flash layout (3 KDA layers + 1 DSA/MoE layer, `assert len(self.layers) == 4`) and slot capacity `B_local <= tile` (`tile=128`).
+- `PiecewiseGraphDecoder` (`rollout/graph_decode.py`) validates the 4-layer GLM-5.3-Flash layout via `integrations/glm5.graph_layout` (3 KDA + dense MLP layers followed by 1 DSA + routed MoE layer) before allocating CUDA graph state, with slot capacity `B_local <= tile` (`tile=128`).
 - Generalizing piecewise graph segmentation to 45-layer checkpoints remains a planned follow-up.

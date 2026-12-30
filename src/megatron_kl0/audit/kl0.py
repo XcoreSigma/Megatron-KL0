@@ -4,29 +4,41 @@ from __future__ import annotations
 from typing import Any, Callable
 
 
+def _validate_fp32_pair(left, right) -> None:
+    import torch
+
+    if left.shape != right.shape or not left.numel():
+        raise ValueError("expected matching non-empty tensor shapes")
+    if left.dtype != torch.float32 or right.dtype != torch.float32:
+        raise ValueError("expected FP32 observations")
+    if not (torch.isfinite(left).all() & torch.isfinite(right).all()).item():
+        raise ValueError("non-finite observations")
+
+
 def bits_diff(x, y) -> int:
     """Count exact byte-level mismatches between two identically shaped tensors."""
     import torch
 
-    assert x.shape == y.shape and x.dtype == y.dtype
+    if x.shape != y.shape or x.dtype != y.dtype:
+        raise ValueError("tensor shape or dtype mismatch")
     return int((x.contiguous().view(torch.uint8) != y.contiguous().view(torch.uint8)).sum())
 
 
 def compare_logprobs(sampler_lp, trainer_lp) -> dict[str, Any]:
-    """Compare FP32 sampler vs trainer logprobs bit-for-bit."""
+    """Compare FP32 sampler vs trainer logprobs bit-for-bit (including signed zero)."""
     import torch
 
-    s_flat = sampler_lp.reshape(-1)
-    t_flat = trainer_lp.reshape(-1)
-    assert s_flat.shape == t_flat.shape, (s_flat.shape, t_flat.shape)
-    assert torch.isfinite(s_flat).all() and torch.isfinite(t_flat).all()
-    delta = t_flat - s_flat
-    diffs = int((s_flat.view(torch.int32) != t_flat.view(torch.int32)).sum().item())
+    _validate_fp32_pair(sampler_lp, trainer_lp)
+    s_flat = sampler_lp.contiguous().view(-1)
+    t_flat = trainer_lp.contiguous().view(-1)
+    mismatch = s_flat.view(torch.int32) != t_flat.view(torch.int32)
+    diffs = int(mismatch.sum().item())
+    delta64 = (t_flat.double() - s_flat.double()).abs()
     return dict(
         bit_diffs=diffs,
         total_positions=int(s_flat.numel()),
-        max_abs_lp_diff=float(delta.abs().max().item()) if s_flat.numel() else 0.0,
-        mean_abs_lp_diff=float(delta.abs().mean().item()) if s_flat.numel() else 0.0,
+        max_abs_lp_diff=float(delta64.max().item()) if diffs else 0.0,
+        mean_abs_lp_diff=float(delta64.mean().item()) if diffs else 0.0,
     )
 
 
@@ -34,12 +46,16 @@ def compare_logits(sampler_rows, trainer_rows) -> dict[str, Any]:
     """Compare full-vocabulary FP32 sampler vs trainer logits and compute FP64 KL per position."""
     import torch
 
-    assert trainer_rows.shape == sampler_rows.shape, (trainer_rows.shape, sampler_rows.shape)
-    lp = sampler_rows.double().log_softmax(-1)
-    lq = trainer_rows.double().log_softmax(-1)
+    _validate_fp32_pair(sampler_rows, trainer_rows)
+    if sampler_rows.ndim != 2:
+        raise ValueError("expected [positions, vocabulary] logits")
+    left = sampler_rows.contiguous()
+    right = trainer_rows.contiguous()
+    lp = left.double().log_softmax(-1)
+    lq = right.double().log_softmax(-1)
     return dict(
-        logit_mismatches=int((trainer_rows.view(torch.int32) != sampler_rows.view(torch.int32)).sum().item()),
-        max_logit_diff=float((trainer_rows - sampler_rows).abs().max().item()),
+        logit_mismatches=int((right.view(torch.int32) != left.view(torch.int32)).sum().item()),
+        max_logit_diff=float((right - left).abs().max().item()),
         kl_per_position=(lp.exp() * (lp - lq)).sum(-1).tolist(),
     )
 
