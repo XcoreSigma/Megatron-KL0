@@ -376,6 +376,110 @@ class TestE2EAndRuntimeHelpers(unittest.TestCase):
             self.assertEqual(res_native["NVTE"], "1")
             self.assertNotIn("--deterministic-mode", res_native["ARGS"])
 
+    def test_model_args_glm53_arbitrary_layers(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        helper = repo_root / "scripts" / "model_args_glm53.sh"
+
+        expected = {
+            "4": "[0]*3+[1]*1",
+            "8": "[0]*3+[1]*5",
+            "12": "[0]*3+[1]*9",
+            "16": "[0]*3+[1]*13",
+            "45": "[0]*3+[1]*42",
+            "2": "[0]*2",
+        }
+        for n_layers, exp_freq in expected.items():
+            with self.subTest(num_layers=n_layers):
+                out = subprocess.check_output(
+                    ["bash", "-c", f'NUM_LAYERS={n_layers} source "{helper}" && printf "%s\\n" "${{MODEL_ARGS[@]}}"'],
+                    text=True,
+                ).splitlines()
+                idx_nl = out.index("--num-layers")
+                idx_mf = out.index("--moe-layer-freq")
+                self.assertEqual(out[idx_nl + 1], n_layers)
+                self.assertEqual(out[idx_mf + 1], exp_freq)
+
+        # Edge case: FIRST_K_DENSE_REPLACE=0 -> all MoE
+        out_all_moe = subprocess.check_output(
+            [
+                "bash",
+                "-c",
+                f'NUM_LAYERS=4 FIRST_K_DENSE_REPLACE=0 source "{helper}" && printf "%s\\n" "${{MODEL_ARGS[@]}}"',
+            ],
+            text=True,
+        ).splitlines()
+        self.assertEqual(out_all_moe[out_all_moe.index("--moe-layer-freq") + 1], "[1]*4")
+
+    def test_run_scripts_ep8_and_multinode_ep16_env(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin = td_path / "bin"
+            fake_bin.mkdir()
+            torchrun_stub = fake_bin / "torchrun"
+            torchrun_stub.write_text(
+                "#!/bin/bash\n"
+                "echo NCCL_IB_DISABLE=${NCCL_IB_DISABLE-<UNSET>}\n"
+                "echo NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME-<UNSET>}\n"
+                "echo GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME-<UNSET>}\n"
+                "echo CASES=${CASES-<UNSET>}\n"
+                "echo ARGS=$*\n"
+            )
+            torchrun_stub.chmod(0o755)
+
+            base_env = {
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "HF_CHECKPOINT": str(td_path / "hf"),
+                "PROMPT_DATA": str(td_path / "prompts.jsonl"),
+                "GPUS": "0,1,2,3,4,5,6,7",
+            }
+
+            def _run(script_name: str, run_name: str, extra: dict[str, str]) -> dict[str, str]:
+                env = dict(base_env)
+                env.update(extra)
+                env["RUN_DIR"] = str(td_path / run_name)
+                out = subprocess.check_output(["bash", str(repo_root / "scripts" / script_name)], env=env, text=True)
+                return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+            # 1. Single-node 8L EP8 on run_e2e.sh
+            res_ep8 = _run("run_e2e.sh", "ep8_e2e", {"NUM_LAYERS": "8", "NPROC": "8"})
+            self.assertEqual(res_ep8["NCCL_IB_DISABLE"], "1")
+            self.assertEqual(res_ep8["NCCL_SOCKET_IFNAME"], "lo")
+            self.assertEqual(res_ep8["CASES"], "16:8,512:8,512:64")
+            self.assertIn("--nnodes=1 --node-rank=0 --master-addr=127.0.0.1", res_ep8["ARGS"])
+            self.assertIn("--nproc-per-node=8", res_ep8["ARGS"])
+            self.assertIn("--num-layers 8", res_ep8["ARGS"])
+            self.assertIn("--moe-layer-freq [0]*3+[1]*5", res_ep8["ARGS"])
+            self.assertIn("--expert-model-parallel-size 8", res_ep8["ARGS"])
+            self.assertIn("--global-batch-size 8", res_ep8["ARGS"])
+
+            # 2. Multi-node 16L EP16 on run_kl0.sh (node rank 1, RDMA enabled, must not clobber with lo/IB_DISABLE=1)
+            res_ep16 = _run(
+                "run_kl0.sh",
+                "ep16_kl0",
+                {
+                    "NUM_LAYERS": "16",
+                    "NNODES": "2",
+                    "NODE_RANK": "1",
+                    "NPROC": "8",
+                    "MASTER_ADDR": "172.2.46.35",
+                    "PORT": "41991",
+                    "NCCL_IB_DISABLE": "0",
+                    "NCCL_SOCKET_IFNAME": "eth0",
+                    "GLOO_SOCKET_IFNAME": "eth0",
+                },
+            )
+            self.assertEqual(res_ep16["NCCL_IB_DISABLE"], "0")
+            self.assertEqual(res_ep16["NCCL_SOCKET_IFNAME"], "eth0")
+            self.assertEqual(res_ep16["GLOO_SOCKET_IFNAME"], "eth0")
+            self.assertIn("--nnodes=2 --node-rank=1 --master-addr=172.2.46.35 --master-port=41991", res_ep16["ARGS"])
+            self.assertIn("--actor-num-nodes 2 --actor-num-gpus-per-node 8", res_ep16["ARGS"])
+            self.assertIn("--num-layers 16", res_ep16["ARGS"])
+            self.assertIn("--moe-layer-freq [0]*3+[1]*13", res_ep16["ARGS"])
+            self.assertIn("--expert-model-parallel-size 16", res_ep16["ARGS"])
+            self.assertIn("--global-batch-size 16", res_ep16["ARGS"])
+            self.assertIn("--n-samples-per-prompt 16", res_ep16["ARGS"])
+
     def test_online_grpo_edit_distance(self):
         from megatron_kl0.training.online_grpo import edit_distance
 

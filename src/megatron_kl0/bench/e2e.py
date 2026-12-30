@@ -44,6 +44,13 @@ from megatron_kl0.training.step import make_single_batch, run_train_step
 VALID_E2E_BACKENDS = VALID_ROLLOUT_BACKENDS
 
 
+def default_cases_for_world_size(world_size: int) -> str:
+    """Return a world-size-aligned default ``CASES`` sweep string."""
+    if world_size <= 0:
+        raise ValueError(f"world_size must be positive, got {world_size}")
+    return f"16:{world_size},512:{world_size},512:{max(64, world_size)}"
+
+
 def parse_cases(spec: str) -> list[tuple[int, int]]:
     """Parse ``'R:B,R:B,...'`` benchmark sweep specification."""
     cases: list[tuple[int, int]] = []
@@ -107,7 +114,11 @@ def main():
 
     cfg = KL0Config.from_env()
     backend = resolve_backend(cfg)
-    cases = parse_cases(os.getenv("CASES", "16:4,512:4,512:64"))
+    raw_cases_env = os.getenv("CASES")
+    if raw_cases_env is not None and raw_cases_env.strip():
+        cases = parse_cases(raw_cases_env)
+    else:
+        cases = None
     repeats = int(os.getenv("REPEATS", "1"))
     if repeats < 1:
         raise ValueError(f"REPEATS must be >= 1, got {repeats}")
@@ -136,6 +147,8 @@ def main():
     a, m = ctx.args, ctx.model
     rank = ctx.rank
     world_size = ctx.world_size
+    if cases is None:
+        cases = parse_cases(default_cases_for_world_size(world_size))
     assert a.tensor_model_parallel_size == 1 and a.rollout_temperature == 1
 
     if backend != "native_train":

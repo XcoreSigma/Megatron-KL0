@@ -2,7 +2,22 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
+
+
+class LayerLayout(NamedTuple):
+    """Per-layer attention and MLP routing topology for GLM-5.3-Flash graph decode."""
+
+    is_kda: bool
+    has_router: bool
+
+
+class BodySegment(NamedTuple):
+    """One static piecewise CUDA-graph body segment and its trailing dynamic boundary."""
+
+    name: str
+    ops: tuple[tuple[str, int], ...]
+    followed_by: tuple[str, int] | None
 
 
 def get_sparse_mla_module():
@@ -46,23 +61,77 @@ def unwrap_gpt_model(model: Any) -> Any:
             return cur
 
 
-def graph_layout(layers: Sequence[Any], attention_module: Any) -> tuple[bool, ...]:
-    """Validate the 4-layer GLM-5.3-Flash graph-decode schedule before allocating CUDA graphs.
+def graph_layout(layers: Sequence[Any], attention_module: Any) -> tuple[LayerLayout, ...]:
+    """Validate an arbitrary N-layer GLM-5.3-Flash schedule before allocating CUDA graphs.
 
-    The static piecewise graph segments implement three dense KDA blocks (layers 0-2)
-    followed by one DSA + routed MoE block (layer 3).
+    Supports any non-empty layer sequence composed of ``KimiDeltaAttention`` or
+    ``NopeDSAttention`` blocks paired with either dense MLPs or routed MoE layers
+    (e.g. 4L, 8L, 12L, 16L, and full 45L GLM-5.3-Flash including KDA+MoE layers).
+    Returns a tuple of ``LayerLayout(is_kda, has_router)`` entries.
     """
-    if len(layers) != 4:
-        raise ValueError("GLM-5.3-Flash graph decode requires exactly four layers")
-    kda = tuple(isinstance(layer.self_attention, attention_module.KimiDeltaAttention) for layer in layers)
-    if kda != (True, True, True, False) or not isinstance(
-        layers[3].self_attention, attention_module.NopeDSAttention
-    ):
-        raise ValueError("graph decode requires KDA, KDA, KDA, DSA in that order")
-    routed = tuple(hasattr(layer.mlp, "router") for layer in layers)
-    if routed != (False, False, False, True):
-        raise ValueError("graph decode requires dense MLPs on layers 0–2 and MoE on layer 3")
-    return kda
+    if not layers:
+        raise ValueError("GLM-5.3-Flash graph decode requires at least one layer")
+    kda_cls = attention_module.KimiDeltaAttention
+    dsa_cls = attention_module.NopeDSAttention
+    layout: list[LayerLayout] = []
+    for idx, layer in enumerate(layers):
+        sa = getattr(layer, "self_attention", None)
+        is_kda = isinstance(sa, kda_cls)
+        is_dsa = isinstance(sa, dsa_cls)
+        if is_kda == is_dsa:
+            raise ValueError(
+                f"Layer {idx} self_attention must be KimiDeltaAttention or NopeDSAttention, "
+                f"got {type(sa).__name__}"
+            )
+        mlp = getattr(layer, "mlp", None)
+        if mlp is None:
+            raise ValueError(f"Layer {idx} is missing mlp")
+        has_router = getattr(mlp, "router", None) is not None
+        layout.append(LayerLayout(is_kda=is_kda, has_router=has_router))
+    return tuple(layout)
+
+
+def plan_piecewise_segments(
+    layout: Sequence[LayerLayout | tuple[bool, bool]],
+) -> tuple[BodySegment, ...]:
+    """Partition an N-layer ``(is_kda, has_router)`` schedule into static body CUDA-graph segments.
+
+    Dynamic boundaries are inserted at every attention core (``kda_core`` / ``dsa_attend``)
+    and every routed MoE layer (``moe_mlp``). Dense MLP layers stay fused inside the static
+    body segment between consecutive dynamic boundaries.
+    """
+    if not layout:
+        raise ValueError("GLM-5.3-Flash graph decode requires at least one layer")
+    segments: list[BodySegment] = []
+    cur_ops: list[tuple[str, int]] = [("embed_expand", 0)]
+
+    def _flush(boundary: tuple[str, int] | None) -> None:
+        nonlocal cur_ops
+        segments.append(
+            BodySegment(
+                name=f"seg_{len(segments)}",
+                ops=tuple(cur_ops),
+                followed_by=boundary,
+            )
+        )
+        cur_ops = []
+
+    for idx, entry in enumerate(layout):
+        is_kda, has_router = bool(entry[0]), bool(entry[1])
+        cur_ops.append(("attn_pre", idx))
+        _flush(("kda_core" if is_kda else "dsa_attend", idx))
+
+        cur_ops.append(("kda_post" if is_kda else "dsa_post", idx))
+        if has_router:
+            cur_ops.append(("moe_pre", idx))
+            _flush(("moe_mlp", idx))
+            cur_ops.append(("moe_post", idx))
+        else:
+            cur_ops.append(("dense_mlp", idx))
+
+    cur_ops.append(("final_head", len(layout) - 1))
+    _flush(None)
+    return tuple(segments)
 
 
 def iter_dsa_layers(model: Any) -> list[tuple[str, Any]]:

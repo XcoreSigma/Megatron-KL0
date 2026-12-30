@@ -311,7 +311,7 @@ class BatchedDualRollout:
         self.tile = tile
         self.kda_layers = [BatchedKdaLayer(mod, tile=tile) for _, mod in glm5.iter_kda_layers(model)]
         self.dsa_layers = [BatchedDsaLayer(mod, tile=tile) for _, mod in glm5.iter_dsa_layers(model)]
-        assert len(self.kda_layers) >= 1 and len(self.dsa_layers) >= 1
+        assert len(self.kda_layers) + len(self.dsa_layers) >= 1
 
     def set_prefill(self, slot_idx: int):
         for c in self.kda_layers:

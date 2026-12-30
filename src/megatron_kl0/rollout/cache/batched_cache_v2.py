@@ -15,7 +15,7 @@ Key optimizations over ``batched_cache.py`` (v1), preserving strict 100% KL0 bit
      grouped heterogeneous decode over arbitrary ``active_slots``.
 3. Optional MoE decode dummy-row masking (``MOE_MASK_DUMMY=1``):
    - Runs exact 128-row router gating, then dispatches only active rows (contiguous ``[:B]`` or
-     arbitrary ``active_slots``) through EP4 All-to-All and scatters back after
+     arbitrary ``active_slots``) through EP All-to-All and scatters back after
      ``combine_postprocess`` so inactive/dummy rows are never communicated.
 """
 from __future__ import annotations
@@ -615,10 +615,10 @@ class BatchedDualRolloutV2:
         self._in_decode = False
         self._active_slots: list[int] | None = None
         self._active_slots_gpu: torch.Tensor | None = None
-        assert len(self.kda_layers) >= 1 and len(self.dsa_layers) >= 1
+        assert len(self.kda_layers) + len(self.dsa_layers) >= 1
 
     def set_idle(self):
-        """Bypass cache mutation during EP4 lockstep dummy forwards when a rank has no prefill work."""
+        """Bypass cache mutation during EP lockstep dummy forwards when a rank has no prefill work."""
         self._in_decode = False
         for c in self.kda_layers:
             c.mode = "idle"

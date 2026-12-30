@@ -6,7 +6,8 @@ Captures all static-shape segments of the 128-row decode forward into CUDA graph
   - Per-offset KDA core graphs (keyed by ``(layer_idx, old=L%64, has_state)``): direct
     ``l2norm_fwd`` + ``chunk_kda_fwd`` with permanently cached ``cu_seqlens``/``cu_seqlens_cpu``/``chunk_indices``.
   - Keeps only dynamic DSA index selection + batched TileLang SparseMLA and
-    EP4 MoE All-to-All eager between graph replays.
+    EP MoE All-to-All eager between graph replays across arbitrary N-layer
+    GLM-5.3-Flash topologies (including KDA+Dense, DSA+MoE, and KDA+MoE layers).
 
 During capture, FLA's bounded (size=4) ``@tensor_cache`` is temporarily disabled and
 permanent ``chunk_indices`` are passed explicitly to ``ShortConvolution`` and ``chunk_kda_fwd``
@@ -101,7 +102,10 @@ class PiecewiseGraphDecoder:
         self.model = model
         self.gpt = glm5.unwrap_gpt_model(model)
         self.layers = list(self.gpt.decoder.layers)
-        self.is_kda = glm5.graph_layout(self.layers, g5n_attn)
+        self.layout = glm5.graph_layout(self.layers, g5n_attn)
+        self.is_kda = tuple(entry.is_kda for entry in self.layout)
+        self.has_router = tuple(entry.has_router for entry in self.layout)
+        self.segments = glm5.plan_piecewise_segments(self.layout)
         self.batch_size = batch_size
         self.tile = tile
         self.max_seq_len = max_seq_len
@@ -117,6 +121,9 @@ class PiecewiseGraphDecoder:
         kda_map = {c.layer: c for c in self.cache.kda_layers}
         dsa_map = {c.layer: c for c in self.cache.dsa_layers}
         self.layer_caches = [kda_map.get(L.self_attention) or dsa_map.get(L.self_attention) for L in self.layers]
+        if any(c is None for c in self.layer_caches):
+            raise RuntimeError("Missing rollout layer cache for one or more decoder layers")
+        self._first_kda_cache = self.cache.kda_layers[0] if self.cache.kda_layers else None
 
         H_model = self.gpt.config.hidden_size
         hc_mult = self.layers[0].hf_config.hc_mult
@@ -257,22 +264,107 @@ class PiecewiseGraphDecoder:
         g_new.copy_(layer.f_b_proj(layer.f_a_proj(x_1th))[0, :B].unflatten(-1, shape))
         b_new.copy_(layer.b_proj(x_1th).sigmoid()[0, :B])
 
-    def _kda_post_and_dense_mlp(self, i: int):
+    def _op_embed_expand(self):
+        L0 = self.layers[0]
+        h0 = self.gpt.embedding(input_ids=self.dec_tokens, position_ids=None)
+        hc = L0.hf_config.hc_mult
+        h_exp = h0.unsqueeze(-2).expand(*h0.shape[:-1], hc, h0.shape[-1]).flatten(-2).contiguous()
+        self.h_streams.copy_(h_exp)
+
+    def _op_attn_pre(self, i: int):
+        Li = self.layers[i]
+        x = self._run_mhc_pre(Li, "attn", self.h_streams, self.post_a[i], self.res_a[i])
+        x = Li.input_layernorm(x)
+        if self.is_kda[i]:
+            self._kda_pre_ops(i, x)
+        else:
+            self._dsa_pre_ops(i, x)
+
+    def _op_kda_post(self, i: int) -> torch.Tensor:
         g5n = glm5.get_glm5_layer_module()
-        L = self.layers[i]
         c = self.layer_caches[i]
         B = self.batch_size
         out = kda_finish(c.layer, self.kda_x[i], self.kda_core_out[i])
         if B < self.tile:
             out = F.pad(out, (0, 0, 0, 0, 0, self.tile - B))
-        h = g5n.mhc_post(out, self.h_streams, self.post_a[i], self.res_a[i])
-        x_f = self._run_mhc_pre(L, "ffn", h, self.post_f[i], self.res_f[i])
-        x_f = L.pre_mlp_layernorm(x_f)
-        out_f, bias_f = L.mlp(x_f)
+        return g5n.mhc_post(out, self.h_streams, self.post_a[i], self.res_a[i])
+
+    def _op_dsa_post(self, i: int) -> torch.Tensor:
+        g5n = glm5.get_glm5_layer_module()
+        ci = self.layer_caches[i]
+        db = self.dsa_bufs[i]
+        B = self.batch_size
+        value = torch.bmm(ci._attn_out.transpose(0, 1), db["wv"].transpose(1, 2)).transpose(0, 1)
+        out_b = ci.layer.o_proj(value.flatten(1))[:B]
+        out = out_b if B == self.tile else F.pad(out_b, (0, 0, 0, self.tile - B))
+        return g5n.mhc_post(out.unsqueeze(1), self.h_streams, self.post_a[i], self.res_a[i])
+
+    def _op_dense_mlp(self, i: int, h: torch.Tensor) -> torch.Tensor:
+        g5n = glm5.get_glm5_layer_module()
+        Li = self.layers[i]
+        x_f = self._run_mhc_pre(Li, "ffn", h, self.post_f[i], self.res_f[i])
+        x_f = Li.pre_mlp_layernorm(x_f)
+        out_f, bias_f = Li.mlp(x_f)
         if bias_f is not None:
             out_f = out_f + bias_f
-        h = g5n.mhc_post(out_f, h, self.post_f[i], self.res_f[i])
-        self.h_streams.copy_(h)
+        return g5n.mhc_post(out_f, h, self.post_f[i], self.res_f[i])
+
+    def _op_moe_pre(self, i: int):
+        Li = self.layers[i]
+        x_f = self._run_mhc_pre(Li, "ffn", self.h_streams, self.post_f[i], self.res_f[i])
+        self.moe_in.copy_(Li.pre_mlp_layernorm(x_f))
+
+    def _op_moe_post(self, i: int) -> torch.Tensor:
+        g5n = glm5.get_glm5_layer_module()
+        return g5n.mhc_post(self.moe_out, self.h_streams, self.post_f[i], self.res_f[i])
+
+    def _op_final_head(self, last_i: int, h: torch.Tensor):
+        L_last = self.layers[last_i]
+        h = h.unflatten(-1, (L_last.hf_config.hc_mult, -1)).float().mean(-2).to(h.dtype)
+        h = self.gpt.decoder.final_layernorm(h)
+        out_fn = get_raw_forward(self.gpt.output_layer)
+        logits, _ = out_fn(h)
+        self.logits_buf.copy_(logits.transpose(0, 1))
+
+    def _exec_segment(self, seg: glm5.BodySegment):
+        h = self.h_streams
+        h_dirty = False
+        for op, idx in seg.ops:
+            if op == "embed_expand":
+                self._op_embed_expand()
+                h = self.h_streams
+                h_dirty = False
+            elif op == "attn_pre":
+                if h_dirty:
+                    self.h_streams.copy_(h)
+                    h = self.h_streams
+                    h_dirty = False
+                self._op_attn_pre(idx)
+            elif op == "kda_post":
+                h = self._op_kda_post(idx)
+                h_dirty = True
+            elif op == "dsa_post":
+                h = self._op_dsa_post(idx)
+                h_dirty = True
+            elif op == "dense_mlp":
+                h = self._op_dense_mlp(idx, h)
+                h_dirty = True
+            elif op == "moe_pre":
+                if h_dirty:
+                    self.h_streams.copy_(h)
+                    h = self.h_streams
+                    h_dirty = False
+                self._op_moe_pre(idx)
+            elif op == "moe_post":
+                h = self._op_moe_post(idx)
+                h_dirty = True
+            elif op == "final_head":
+                self._op_final_head(idx, h)
+                h_dirty = False
+            else:
+                raise ValueError(f"Unknown body graph op: {op!r}")
+        if h_dirty:
+            self.h_streams.copy_(h)
 
     def _dsa_pre_ops(self, i: int, x: torch.Tensor):
         c = self.layer_caches[i]
@@ -288,8 +380,6 @@ class PiecewiseGraphDecoder:
         db["wv"].copy_(wv)
 
     def _capture_body_graphs(self):
-        g5n = glm5.get_glm5_layer_module()
-
         if self._body_captured:
             return
         hist_bak = {
@@ -298,62 +388,12 @@ class PiecewiseGraphDecoder:
             if self.is_kda[i]
         }
 
-        def seg_0():
-            L0 = self.layers[0]
-            h0 = self.gpt.embedding(input_ids=self.dec_tokens, position_ids=None)
-            hc = L0.hf_config.hc_mult
-            h_exp = h0.unsqueeze(-2).expand(*h0.shape[:-1], hc, h0.shape[-1]).flatten(-2).contiguous()
-            self.h_streams.copy_(h_exp)
-            x = self._run_mhc_pre(L0, "attn", self.h_streams, self.post_a[0], self.res_a[0])
-            x = L0.input_layernorm(x)
-            self._kda_pre_ops(0, x)
-
-        self._body_graphs["seg_0"] = _capture_graph(seg_0, self.body_pool, self._cap_stream)
-
-        for i in (1, 2):
-            def seg_mid(_prev=i - 1, _cur=i):
-                self._kda_post_and_dense_mlp(_prev)
-                Lc = self.layers[_cur]
-                x = self._run_mhc_pre(Lc, "attn", self.h_streams, self.post_a[_cur], self.res_a[_cur])
-                x = Lc.input_layernorm(x)
-                self._kda_pre_ops(_cur, x)
-
-            self._body_graphs[f"seg_{i}"] = _capture_graph(seg_mid, self.body_pool, self._cap_stream)
-
-        def seg_3():
-            self._kda_post_and_dense_mlp(2)
-            L3 = self.layers[3]
-            x = self._run_mhc_pre(L3, "attn", self.h_streams, self.post_a[3], self.res_a[3])
-            x = L3.input_layernorm(x)
-            self._dsa_pre_ops(3, x)
-
-        self._body_graphs["seg_3"] = _capture_graph(seg_3, self.body_pool, self._cap_stream)
-
-        def seg_4():
-            L3 = self.layers[3]
-            c3 = self.layer_caches[3]
-            db = self.dsa_bufs[3]
-            B = self.batch_size
-            value = torch.bmm(c3._attn_out.transpose(0, 1), db["wv"].transpose(1, 2)).transpose(0, 1)
-            out_b = c3.layer.o_proj(value.flatten(1))[:B]
-            out = out_b if B == self.tile else F.pad(out_b, (0, 0, 0, self.tile - B))
-            h = g5n.mhc_post(out.unsqueeze(1), self.h_streams, self.post_a[3], self.res_a[3])
-            self.h_streams.copy_(h)
-            x_f = self._run_mhc_pre(L3, "ffn", self.h_streams, self.post_f[3], self.res_f[3])
-            self.moe_in.copy_(L3.pre_mlp_layernorm(x_f))
-
-        self._body_graphs["seg_4"] = _capture_graph(seg_4, self.body_pool, self._cap_stream)
-
-        def seg_5():
-            L3 = self.layers[3]
-            h = g5n.mhc_post(self.moe_out, self.h_streams, self.post_f[3], self.res_f[3])
-            h = h.unflatten(-1, (L3.hf_config.hc_mult, -1)).float().mean(-2).to(h.dtype)
-            h = self.gpt.decoder.final_layernorm(h)
-            out_fn = get_raw_forward(self.gpt.output_layer)
-            logits, _ = out_fn(h)
-            self.logits_buf.copy_(logits.transpose(0, 1))
-
-        self._body_graphs["seg_5"] = _capture_graph(seg_5, self.body_pool, self._cap_stream)
+        for seg in self.segments:
+            self._body_graphs[seg.name] = _capture_graph(
+                lambda _seg=seg: self._exec_segment(_seg),
+                self.body_pool,
+                self._cap_stream,
+            )
 
         for i, d in hist_bak.items():
             for n, t in d.items():
@@ -622,7 +662,8 @@ class PiecewiseGraphDecoder:
 
     def _prepare_hetero_kda_meta(self, active_slots: list[int]) -> tuple[int, bool]:
         """Populate shared GPU index/mask buffers via race-free pinned non-blocking H2D copies."""
-        c0 = self.layer_caches[0]
+        c0 = self._first_kda_cache
+        assert c0 is not None, "_prepare_hetero_kda_meta called without any KDA layer"
         B = self.batch_size
         active_set = set(active_slots)
         old_i, old_cpu = self._hetero_old_ring.acquire()
@@ -798,48 +839,54 @@ class PiecewiseGraphDecoder:
                 )
 
     def step(self, cur_toks: torch.Tensor, active_slots: list[int] | None = None) -> torch.Tensor:
-        """Execute one full 4-layer graphed decode step for ``cur_toks: [B]`` -> ``logits [1, tile, V]``.
+        """Execute one full N-layer graphed decode step for ``cur_toks: [B]`` -> ``logits [1, tile, V]``.
 
         Supports both uniform-length batches (using per-offset KDA CUDA graphs) and
-        heterogeneous / partially-active continuous-batching slots (reusing all 6
-        static body CUDA graphs with varlen active-slot KDA and DSA).
+        heterogeneous / partially-active continuous-batching slots (reusing all
+        planned static body CUDA graphs with varlen active-slot KDA and DSA).
         """
         if not self._body_captured:
             self._ensure_cache_buffers_for_capture()
             self._capture_body_graphs()
 
-        c0 = self.layer_caches[0]
+        c0 = self._first_kda_cache
         B = self.batch_size
         slots = list(range(B)) if active_slots is None else active_slots
         kda_mode = "eager"
         seg_bucket = BLOCK
         any_commit = False
-        if len(slots) == B:
-            old0 = c0.lengths[0] % BLOCK
-            hs0 = c0.has_state[0]
-            if all((c0.lengths[b] % BLOCK) == old0 and c0.has_state[b] == hs0 for b in range(B)):
-                kda_mode = "uniform_mod"
-        if kda_mode == "eager" and slots and all(c0.has_state[b] for b in slots):
-            seg_bucket, any_commit = self._prepare_hetero_kda_meta(slots)
-            kda_mode = "hetero_graphed"
+        if c0 is not None:
+            if len(slots) == B:
+                old0 = c0.lengths[0] % BLOCK
+                hs0 = c0.has_state[0]
+                if all((c0.lengths[b] % BLOCK) == old0 and c0.has_state[b] == hs0 for b in range(B)):
+                    kda_mode = "uniform_mod"
+            if kda_mode == "eager" and slots and all(c0.has_state[b] for b in slots):
+                seg_bucket, any_commit = self._prepare_hetero_kda_meta(slots)
+                kda_mode = "hetero_graphed"
 
         self.dec_tokens[0, : self.batch_size].copy_(cur_toks)
-        self._body_graphs["seg_0"].replay()
-        self._run_kda_core(0, active_slots, kda_mode=kda_mode, seg_bucket=seg_bucket, any_commit=any_commit)
-        self._body_graphs["seg_1"].replay()
-        self._run_kda_core(1, active_slots, kda_mode=kda_mode, seg_bucket=seg_bucket, any_commit=any_commit)
-        self._body_graphs["seg_2"].replay()
-        self._run_kda_core(2, active_slots, kda_mode=kda_mode, seg_bucket=seg_bucket, any_commit=any_commit)
-        self._body_graphs["seg_3"].replay()
-        self._run_dsa_attend_eager(3, active_slots)
-        self._body_graphs["seg_4"].replay()
-
-        out_m, bias_m = self.layers[3].mlp(self.moe_in)
-        if bias_m is not None:
-            out_m = out_m + bias_m
-        self.moe_out.copy_(out_m)
-
-        self._body_graphs["seg_5"].replay()
+        for seg in self.segments:
+            self._body_graphs[seg.name].replay()
+            if seg.followed_by is not None:
+                kind, idx = seg.followed_by
+                if kind == "kda_core":
+                    self._run_kda_core(
+                        idx,
+                        active_slots,
+                        kda_mode=kda_mode,
+                        seg_bucket=seg_bucket,
+                        any_commit=any_commit,
+                    )
+                elif kind == "dsa_attend":
+                    self._run_dsa_attend_eager(idx, active_slots)
+                elif kind == "moe_mlp":
+                    out_m, bias_m = self.layers[idx].mlp(self.moe_in)
+                    if bias_m is not None:
+                        out_m = out_m + bias_m
+                    self.moe_out.copy_(out_m)
+                else:
+                    raise ValueError(f"Unknown dynamic boundary: {kind!r}")
         return self.logits_buf
 
     def rollout_context(self):

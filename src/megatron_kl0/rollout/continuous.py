@@ -3,12 +3,12 @@
 Design overview:
 - Maintains a fixed pool of ``slot_capacity`` (``1 <= slot_capacity <= cache_tile``)
   pre-allocated GPU cache slots per rank, reusing the exact static piecewise CUDA-graph
-  body segments (``seg_0..seg_5``) from ``PiecewiseGraphDecoder`` (or ``BatchedDualRolloutV2``
+  body segments from ``PiecewiseGraphDecoder`` (or ``BatchedDualRolloutV2``
   in eager mode).
 - Dynamically admits queued requests into freed slots as soon as any active sequence hits
   an EOS token or its ``max_new_tokens`` budget, eliminating static padding bubbles across
   heterogeneous prompt lengths and heavy-tailed response lengths.
-- Coordinates EP4 (multi-rank expert-parallel) collectives without deadlocks using a single
+- Coordinates multi-rank expert-parallel (EP) collectives without deadlocks using a single
   2-int ``MAX`` all-reduce ``[local_need_prefill, local_active_slots]`` per iteration:
   - Whenever ``global_need_prefill > 0``, all ranks execute ``global_need_prefill`` lockstep
     prefill rounds (ranks without pending work run a minimal idle dummy forward with
@@ -452,9 +452,9 @@ def rollout_continuous(
 ) -> ContinuousRolloutResult:
     """Execute slot-based continuous-batching rollout with strict KL0 preservation.
 
-    Supports both ``piecewise_graph`` (reusing all 6 static body CUDA graphs across
+    Supports both ``piecewise_graph`` (reusing all planned static body CUDA graphs across
     heterogeneous lengths and dynamic slot refills) and ``batched_eager``
-    (``BatchedDualRolloutV2``). Coordinates multi-rank EP4 collectives without deadlocks.
+    (``BatchedDualRolloutV2``). Coordinates multi-rank EP collectives without deadlocks.
     """
     import torch
     import torch.distributed as dist
@@ -555,7 +555,7 @@ def rollout_continuous(
         act_idx_ring_used = [False] * 16
         act_idx_cursor = 0
 
-        # Pre-build tiny dummy batch for EP4 lockstep idle prefill rounds.
+        # Pre-build tiny dummy batch for multi-rank EP lockstep idle prefill rounds.
         idle_packed = prepare_packed_batch(
             ctx.sm,
             ctx.data_iterator_cls,

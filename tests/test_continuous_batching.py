@@ -7,7 +7,7 @@ import types
 import unittest
 from unittest.mock import patch
 
-from megatron_kl0.bench.e2e import parse_eos_ids, parse_int_list
+from megatron_kl0.bench.e2e import default_cases_for_world_size, parse_eos_ids, parse_int_list
 from megatron_kl0.integrations.megatron import RuntimeContext
 from megatron_kl0.rollout.continuous import (
     ContinuousBatchScheduler,
@@ -212,6 +212,51 @@ class TestContinuousBatchScheduler(unittest.TestCase):
         self.assertEqual(m2.active_slot_steps, 0)
         self.assertGreater(m2.idle_prefill_calls, 0)
 
+    def test_ep8_and_ep16_lockstep_skewed_ranks_zero_deadlock(self):
+        EOS = 777
+        for world_size in (8, 16):
+            with self.subTest(world_size=world_size):
+                rank_reqs = []
+                for r in range(world_size):
+                    if r % 4 == 0:
+                        # Busy short-burst rank with an immediate token-0 EOS
+                        reqs = [
+                            RolloutRequest(r * 10 + 0, (1, 2), 4, r * 100 + 0, frozenset({EOS})),
+                            RolloutRequest(r * 10 + 1, (1, 2, 3), 3, r * 100 + 1),
+                            RolloutRequest(r * 10 + 2, (1, 2), 2, r * 100 + 2),
+                        ]
+                    elif r % 4 == 1:
+                        # Long-tail straggler rank
+                        reqs = [RolloutRequest(r * 10 + 0, (5, 6), 12 + (r % 5), r * 100 + 0)]
+                    elif r % 4 == 2:
+                        # Single-token rank -> idle during all decode steps
+                        reqs = [RolloutRequest(r * 10 + 0, (8, 9), 1, r * 100 + 0)]
+                    else:
+                        # Multi-wave mixed rank with mid-decode EOS
+                        reqs = [
+                            RolloutRequest(r * 10 + 0, (11, 12), 6, r * 100 + 0, frozenset({EOS})),
+                            RolloutRequest(r * 10 + 1, (11, 12), 5, r * 100 + 1),
+                            RolloutRequest(r * 10 + 2, (11, 12), 4, r * 100 + 2),
+                            RolloutRequest(r * 10 + 3, (11, 12), 3, r * 100 + 3),
+                        ]
+                    rank_reqs.append(reqs)
+
+                schedulers = [ContinuousBatchScheduler(r, slot_capacity=2) for r in rank_reqs]
+
+                def _stream(req: RolloutRequest, step: int) -> int:
+                    if req.request_id % 40 == 0 and step == 0:
+                        return EOS
+                    if req.request_id % 10 == 0 and (req.request_id // 10) % 4 == 3 and step == 2:
+                        return EOS
+                    return 200 + step
+
+                prefill_rounds, decode_steps = _simulate_distributed_lockstep(schedulers, _stream)
+                for r, sched in enumerate(schedulers):
+                    comp, m = sched.finalize()
+                    self.assertEqual(m.decode_steps, decode_steps)
+                    self.assertEqual(m.prefill_calls + m.idle_prefill_calls, prefill_rounds)
+                    self.assertEqual([c.request_id for c in comp], [req.request_id for req in rank_reqs[r]])
+
 
 class TestVariableLengthTrainingAndE2EHelpers(unittest.TestCase):
     def test_make_multi_batch_and_run_train_step_variable_resp_lengths(self):
@@ -283,11 +328,16 @@ class TestVariableLengthTrainingAndE2EHelpers(unittest.TestCase):
         self.assertEqual(parse_eos_ids(None), [])
         self.assertEqual(parse_eos_ids("2, 151329"), [2, 151329])
         self.assertEqual(parse_eos_ids("auto", tokenizer=types.SimpleNamespace(eos_token_id=151329)), [151329])
-        self.assertEqual(
-            parse_eos_ids("auto", tokenizer=types.SimpleNamespace(eos_token_id=[2, 151329])), [2, 151329]
-        )
+        self.assertEqual(parse_eos_ids("auto", tokenizer=types.SimpleNamespace(eos_token_id=[2, 151329])), [2, 151329])
         with self.assertRaises(ValueError):
             parse_eos_ids("-1")
+
+        self.assertEqual(default_cases_for_world_size(4), "16:4,512:4,512:64")
+        self.assertEqual(default_cases_for_world_size(8), "16:8,512:8,512:64")
+        self.assertEqual(default_cases_for_world_size(16), "16:16,512:16,512:64")
+        self.assertEqual(default_cases_for_world_size(128), "16:128,512:128,512:128")
+        with self.assertRaises(ValueError):
+            default_cases_for_world_size(0)
 
     def test_build_rollout_requests(self):
         reqs = build_rollout_requests([[1, 2], [3, 4, 5]], [8, 16], seed_base=50, eos_token_ids=[2])
@@ -304,26 +354,26 @@ class TestVariableLengthTrainingAndE2EHelpers(unittest.TestCase):
             build_rollout_requests([[1, 2], [3, 4]], [8, 16], seed_base=50, request_ids=[0])
 
     def test_per_request_seed_uniqueness_and_rank_slot_invariance(self):
-        # EP4, B=128 across 6 steps: all 128 * 6 = 768 seeds must be strictly unique.
-        world_size = 4
-        b_local = 32
+        # Verify strict collision-free seeds across EP4, EP8, and EP16 multi-step sweeps.
         base_seed = 4242
-        seen_seeds = set()
-        for step in range(6):
-            for rank in range(world_size):
-                req_ids = [j * world_size + rank for j in range(b_local)]
-                prompts = [[10, 11] for _ in range(b_local)]
-                reqs = build_rollout_requests(
-                    prompts,
-                    16,
-                    base_seed,
-                    request_ids=req_ids,
-                    step_idx=step,
-                )
-                for req in reqs:
-                    self.assertNotIn(req.seed, seen_seeds)
-                    seen_seeds.add(req.seed)
-        self.assertEqual(len(seen_seeds), world_size * b_local * 6)
+        for world_size, b_local in ((4, 32), (8, 16), (16, 8)):
+            with self.subTest(world_size=world_size, b_local=b_local):
+                seen_seeds = set()
+                for step in range(6):
+                    for rank in range(world_size):
+                        req_ids = [j * world_size + rank for j in range(b_local)]
+                        prompts = [[10, 11] for _ in range(b_local)]
+                        reqs = build_rollout_requests(
+                            prompts,
+                            16,
+                            base_seed,
+                            request_ids=req_ids,
+                            step_idx=step,
+                        )
+                        for req in reqs:
+                            self.assertNotIn(req.seed, seen_seeds)
+                            seen_seeds.add(req.seed)
+                self.assertEqual(len(seen_seeds), world_size * b_local * 6)
 
         # Moving logical request 42 from rank 0 slot 0 to rank 3 slot 7 preserves exact seed & draws.
         req_a = build_rollout_requests([[1, 2, 3]], [5], base_seed, request_ids=[42], step_idx=2)[0]
@@ -433,6 +483,15 @@ class TestCpuSyncGroupLifecycle(unittest.TestCase):
             # Explicit reset with destroy=True destroys subgroup without destroying WORLD
             reset_cpu_sync_group(destroy=True)
             self.assertEqual(destroyed, [g2])
+
+            # 8-rank and 16-rank Gloo group creation pass full rank lists [0..W-1]
+            for ws in (8, 16):
+                new_world = object()
+                world_holder["world"] = new_world
+                fake_dist.group.WORLD = new_world
+                g_ws = _get_cpu_sync_group(ws)
+                self.assertEqual(g_ws[2], tuple(range(ws)))
+                self.assertEqual(g_ws[3], "gloo")
 
     def test_collective_opt_out_and_asymmetric_new_group_failure(self):
         # 1) Collective opt-out (e.g. one rank lacks gloo -> MIN=0 across WORLD): returns None, no new_group call
