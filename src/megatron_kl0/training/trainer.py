@@ -1,4 +1,4 @@
-"""Single-framework Megatron strict KL0 rollout + training entrypoint."""
+"""Synchronous rollout and training on a shared Megatron model."""
 from __future__ import annotations
 
 import json
@@ -8,7 +8,7 @@ import torch
 import torch.distributed as dist
 
 from megatron_kl0.audit.kl0 import TrainingAuditObserver, compare_logits, compare_logprobs
-from megatron_kl0.config import KL0Config, parse_bool_env
+from megatron_kl0.config import ARCHITECTURE, ENGINE_MODE, KL0Config, parse_bool_env
 from megatron_kl0.determinism import dynamic_rows, fixed_moe
 from megatron_kl0.installer import install_kl0
 from megatron_kl0.integrations.slime import get_slime_loss_module
@@ -130,6 +130,8 @@ def main():
             sync_cuda=False,
         )
         result = dict(
+            architecture=ARCHITECTURE,
+            mode=ENGINE_MODE,
             tokens=tokens.tolist(),
             sampler=sampled.tolist(),
             grad_norm=step_res.grad_norm,

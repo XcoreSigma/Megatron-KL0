@@ -61,6 +61,15 @@ class _DummyModel:
 
 
 class TestPublicContractAndImports(unittest.TestCase):
+    def test_architecture_is_independent_of_decode_strategy(self):
+        from megatron_kl0.bench.e2e import execution_metadata
+
+        for backend in ("seq", "batched_eager", "piecewise_graph"):
+            engine = KL0Engine(_make_dummy_ctx(), KL0Config(rollout_backend=backend))
+            self.assertEqual((engine.architecture, engine.mode), ("homogeneous", "single"))
+            self.assertEqual(execution_metadata(backend), {"architecture": engine.architecture, "mode": engine.mode})
+        self.assertEqual(execution_metadata("native_train"), {"architecture": None, "mode": None})
+
     def test_version_and_top_level_exports_zero_third_party_deps(self):
         self.assertEqual(megatron_kl0.__version__, "0.2.0")
         src_dir = Path(__file__).resolve().parent.parent / "src"
@@ -384,7 +393,8 @@ class TestGraphLayoutValidation(unittest.TestCase):
     def test_piecewise_segment_execution_order_and_h_streams_handoff_cpu(self):
         """Verify PiecewiseGraphDecoder._exec_segment and step() on 4L, 8L (KDA+MoE), and 45L without CUDA."""
         stub_mods: dict[str, types.ModuleType] = {}
-        if importlib.util.find_spec("torch") is None:
+        # A CPU-only PyTorch installation can also lack the Triton kernels.
+        if importlib.util.find_spec("torch") is None or importlib.util.find_spec("triton") is None:
             fake_torch = types.ModuleType("torch")
             fake_nn = types.ModuleType("torch.nn")
             fake_nn_f = types.ModuleType("torch.nn.functional")

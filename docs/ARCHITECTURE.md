@@ -1,22 +1,48 @@
-# Architecture & KL0 Design Notes
+# Unified training and inference in Megatron-KL0
 
 ## Overview
 
+Megatron-KL0 uses **homogeneous training and inference** (训推同构).
+Both paths run the Megatron implementation of the model. The current
+single-engine deployment also shares a model instance on each rank.
+
 ```text
-                Shared Megatron Weights (BF16, EP4)
-                                │
-                 ┌──────────────┴──────────────┐
-                 │                             │
-      Rollout Sampling (eval)         Slime Training (train)
-      - P2-b Piecewise CUDA Graph     - Full-sequence forward
-        or P2-a BatchedDualRolloutV2  - Persistent CTA DSA bwd
-        or CompactDSA + KdaRollout    - TRAIN_PAD=floor (>=256)
-      - MOE_PAD=active (>=128)        - P0+P1 Sparse output_layer
-      - MOE_MASK_DUMMY=1 slice        - Triton det_logprob (or LP_CHUNK=1)
-                 │                             │
-                 └──────── Strict KL0 ─────────┘
-             (0 bit diff in FP32 logprobs & logits)
+                    Shared Megatron model at version v
+                       /                        \
+            Incremental rollout             Full-sequence replay
+            KDA and DSA caches              Same prompt and response
+                       |                              |
+                 Sampled scores                 Replayed scores
+                       \                            /
+                        FP32 bit comparison at v
 ```
+
+The trainer captures its scores before updating the weights. The next
+rollout reads the updated model in place. The two paths see different
+sequence lengths and batch shapes. A change in
+reduction order can alter a score even with identical weights. The alignment
+strategies below address these differences. Full-vocabulary logits, FP64 KL
+and reproducibility across independent runs require additional audits.
+
+## Reading execution metadata
+
+| Dimension | Shared Megatron path | What it describes |
+| --- | --- | --- |
+| Architecture | `homogeneous` | Megatron implements both training and inference. |
+| Engine mode | `single` | Rollout and training use the same model instance on each rank. |
+| Scheduling | Synchronous | The next rollout follows the optimizer update. |
+| Numerical agreement | Measured per run | Compare scores at the same policy version and token positions. |
+
+For example, two Megatron replicas would still be homogeneous, but would
+need a way to synchronize weights. A **heterogeneous** pair (训推异构)
+such as SGLang and Megatron uses different model implementations even
+when both engines occupy the same GPUs. The slime adapter handles that
+comparison outside this package.
+
+The E2E summary and the trainer’s per-step JSON report `architecture` and
+`mode`. In the E2E summary, `backend` names the decode strategy (`seq`,
+`batched_eager` or `piecewise_graph`). The training-only `native_train`
+baseline sets both architecture and mode to `null` because it has no rollout.
 
 ## Layered Package Architecture (Acyclic DAG)
 
@@ -94,14 +120,14 @@ Key structural invariants:
    - `fast_moe_pad.py` eliminates autograd and `sizes.tolist()` D2H sync overhead on the eval decode path while preserving `ROW_STATS` telemetry when enabled.
 
 6. **Logprob & Output-Layer Training Acceleration (`training/resp_logprob.py`, `training/sparse_output.py`, `kernels/det_logprob.py`)**
-   - **P0 (`resp_logprob.py`)**: Slices logits to response rows only and skips redundant TP=1 `_maybe_all_reduce`, cutting 2K+16 training latency from 2,472.4 ms to 450.1 ms.
-   - **P1 (`sparse_output.py`)**: Executes `output_layer` only on 128-row tiles overlapping response logit positions (skipping 77%–91% of tiles), dropping 2K+16 training to 391.6 ms with 100% bit-exact parity vs `train-rows/floor`.
-   - **P0+ (`det_logprob.py`)**: Batch-size-invariant Triton logprob + entropy kernel drops 2K+16 training to 379.5 ms and 2K+512 to 405.2 ms (~1.21× native Megatron).
+   - **Response log probabilities (`resp_logprob.py`)**: Slices logits to response rows only and skips redundant TP=1 `_maybe_all_reduce`, cutting 2K+16 training latency from 2,472.4 ms to 450.1 ms.
+   - **Sparse output projection (`sparse_output.py`)**: Executes `output_layer` only on 128-row tiles overlapping response logit positions (skipping 77%–91% of tiles), dropping 2K+16 training to 391.6 ms with 100% bit-exact parity vs `train-rows/floor`.
+   - **Deterministic log probabilities (`det_logprob.py`)**: Batch-size-invariant Triton logprob + entropy kernel drops 2K+16 training to 379.5 ms and 2K+512 to 405.2 ms (~1.21× native Megatron).
 
 7. **Dual-Cache Incremental & Piecewise CUDA-Graphed Rollout (`rollout/cache/compact_dsa.py`, `rollout/cache/kda_cache.py`, `rollout/cache/batched_cache_v2.py`, `rollout/graph_decode.py`)**
-   - **DSA**: Caches compressed KV, indexer keys, gates, and completed pool summaries; P2-a packs `B_local <= 128` live tokens into a single 128-row tile with a single batched TileLang `sparse_mla_fwd` launch.
+   - **DSA**: Caches compressed KV, indexer keys, gates, and completed pool summaries. Batched decoding packs `B_local <= 128` live tokens into a single 128-row tile with a single batched TileLang `sparse_mla_fwd` launch.
    - **KDA**: Commits FP32 recurrent state strictly at 64-token chunk boundaries (`IS_VARLEN=True`, `safe_gate=False`) and replays only the bounded incomplete tail (`<64` rows) with short-conv history.
-   - **P2-b (`graph_decode.py`)**: Captures 6 static body CUDA graphs (separate `body_pool`) plus per-`(layer, seg_len, has_state)` KDA replay/commit graphs (separate `kda_pool`), keeping dynamic EP MoE all-to-all and DSA attention eager between graph segments. During `_capture_graph`, FLA's 4-slot `@tensor_cache` is temporarily disabled (`FLA_DISABLE_TENSOR_CACHE=True`) and `maxsize=None`-cached `cu_seqlens` / `cu_seqlens_cpu` / `chunk_indices` are passed explicitly so graph replays remain valid across `optimizer.step()` updates.
+   - **Piecewise CUDA graphs (`graph_decode.py`)**: Captures static body graphs according to the layer layout (6 for four layers, 14 for eight and 22 for twelve) (separate `body_pool`) plus per-`(layer, seg_len, has_state)` KDA replay/commit graphs (separate `kda_pool`), keeping dynamic EP MoE all-to-all and DSA attention eager between graph segments. During `_capture_graph`, FLA's 4-slot `@tensor_cache` is temporarily disabled (`FLA_DISABLE_TENSOR_CACHE=True`) and `maxsize=None`-cached `cu_seqlens` / `cu_seqlens_cpu` / `chunk_indices` are passed explicitly so graph replays remain valid across `optimizer.step()` updates.
 
 8. **Cold-Cache FLA Triton Autotune Drift Across Sequence-Length Buckets & Backward Reductions (`determinism/fla_autotune.py`)**
    - Upstream FLA `l2norm_fwd_kernel` / `layer_norm_gated_fwd_kernel` (and their `_bwd_kernel` counterparts) include sequence-length bucket `NB = triton.cdiv(T, 65536)` in Triton autotuner keys, where `>= 32 threads/row` configs change FP32 `tl.sum(..., axis=1)` reduction order by 1 BF16 ULP relative to `<= 16 threads/row` configs.

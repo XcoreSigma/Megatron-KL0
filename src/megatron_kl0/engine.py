@@ -1,6 +1,6 @@
 """Public lifecycle and rollout engine boundary for megatron-kl0.
 
-``KL0Engine`` owns single-framework Megatron KL0 patch installation, fixed-length
+``KL0Engine`` manages shared Megatron patch installation, fixed-length
 and continuous-batching rollout dispatch, and model ``training``-state preservation.
 Higher-level orchestration (weight versioning, taint handling, and collective
 pre-flight synchronization) belongs to the application layer.
@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from megatron_kl0.config import KL0Config
+from megatron_kl0.config import ARCHITECTURE, ENGINE_MODE, KL0Config
 from megatron_kl0.installer import install_kl0
 from megatron_kl0.integrations.megatron import RuntimeContext
 from megatron_kl0.patch_registry import InstallReport
@@ -24,6 +24,9 @@ from megatron_kl0.rollout.continuous import (
 
 class KL0Engine:
     """Side-effect-free controller for a single Megatron KL0 model instance."""
+
+    architecture = ARCHITECTURE
+    mode = ENGINE_MODE
 
     def __init__(self, ctx: RuntimeContext, config: KL0Config | None = None) -> None:
         self.ctx = ctx

@@ -1,10 +1,25 @@
 # Megatron-KL0
 
-**Bit-exact rollout and deterministic training for Megatron-LM**
+**Unified training and inference for bit-exact on-policy RL**
 
-Megatron-KL0 shares weights between rollout and training to keep sampled-token log probabilities bit-exact. It supports **GLM-5.3-Flash** (KDA + DSA + MoE) on H200 with dual-cache decoding, piecewise CUDA graphs, and slot-based continuous batching.
+Megatron-KL0 uses the same Megatron model instance to generate responses and
+train on them. Each expert-parallel rank updates its weights in place, so the
+next rollout needs no transfer to a separate inference engine.
 
-The Python package applies patches at runtime and leaves the Megatron-LM, `slime`, FLA, and TileLang source trees unchanged. See the [architecture notes](docs/ARCHITECTURE.md) for details.
+This is a **homogeneous training and inference** architecture (训推同构).
+Incremental decoding and full-sequence training still use different batch
+shapes and caches. Megatron-KL0 aligns the numerical operations and checks
+that the FP32 log probability of each sampled token matches the trainer’s
+replay at the same policy version, before the optimizer step.
+
+For **GLM-5.3-Flash** on H200, the engine supports KDA and DSA caches,
+piecewise CUDA graphs and continuous batching. It installs runtime patches
+without editing Megatron-LM, slime, FLA or TileLang. See the
+[architecture notes](docs/ARCHITECTURE.md) for the execution model.
+
+For slime workflows, [Slime-KL0](https://github.com/XcoreSigma/Slime-KL0)
+connects this engine to the training loop. It can also audit a **heterogeneous**
+deployment (训推异构) with SGLang inference and Megatron training.
 
 ## Verified Results
 
@@ -42,7 +57,15 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 ### Use the `KL0Engine` API (`megatron-kl0 0.2.0`)
 
-`KL0Engine(ctx, config)` is the stable single-framework Megatron KL0 engine boundary. Construction has no side effects; `open()` installs patches and returns `InstallReport`; `close()` is idempotent; `generate(...)` and `generate_continuous(...)` dispatch via `config.rollout_backend` while preserving `model.training`. Higher-level policy weight versioning, taint handling, and collective pre-flight coordination belong to the application layer.
+Pass the trainer’s existing runtime context to `KL0Engine`. Construction has no
+side effects. `open()` installs patches and returns an `InstallReport`. You can
+safely call `close()` more than once. Both generation methods restore the
+model’s previous training mode. The application coordinates ranks, tracks
+policy versions and handles failed sessions.
+
+`engine.architecture` is `"homogeneous"` and `engine.mode` is `"single"`.
+`ROLLOUT_BACKEND` selects a decoding algorithm within Megatron. Changing
+the algorithm leaves the architecture and engine count unchanged.
 
 ```python
 from megatron_kl0 import (

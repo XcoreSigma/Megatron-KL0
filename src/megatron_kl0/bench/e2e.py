@@ -26,7 +26,14 @@ from megatron_kl0.audit.kl0 import (
     merge_kl0_rep_stats,
     reduce_kl0_stats,
 )
-from megatron_kl0.config import KL0Config, VALID_ROLLOUT_BACKENDS, normalize_rollout_backend, parse_bool_env
+from megatron_kl0.config import (
+    ARCHITECTURE,
+    ENGINE_MODE,
+    KL0Config,
+    VALID_ROLLOUT_BACKENDS,
+    normalize_rollout_backend,
+    parse_bool_env,
+)
 from megatron_kl0.installer import install_dsa_backward, install_kl0
 from megatron_kl0.integrations.slime import get_slime_loss_module
 from megatron_kl0.rollout.backends import (
@@ -42,6 +49,13 @@ from megatron_kl0.training.runtime import attach_dsa_bwd_observer, init_runtime
 from megatron_kl0.training.step import make_single_batch, run_train_step
 
 VALID_E2E_BACKENDS = VALID_ROLLOUT_BACKENDS
+
+
+def execution_metadata(backend: str) -> dict[str, str | None]:
+    """Training alone has no rollout implementation to compare with Megatron."""
+    if backend == "native_train":
+        return {"architecture": None, "mode": None}
+    return {"architecture": ARCHITECTURE, "mode": ENGINE_MODE}
 
 
 def default_cases_for_world_size(world_size: int) -> str:
@@ -443,6 +457,7 @@ def main():
 
     if rank == 0:
         summary = dict(
+            **execution_metadata(backend),
             backend=backend,
             continuous_batch=continuous_batch,
             per_request_rng=per_request_rng,

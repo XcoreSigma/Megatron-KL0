@@ -1,4 +1,4 @@
-"""Central configuration for single-framework Megatron KL0 training and rollout."""
+"""Central configuration for unified Megatron training and inference."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -15,6 +15,11 @@ def parse_bool_env(name: str, default: bool = False) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() not in ("", "0", "false", "no", "off")
+
+
+# These describe the shared Megatron implementation, independent of decode strategy.
+ARCHITECTURE = "homogeneous"
+ENGINE_MODE = "single"
 
 
 VALID_ROLLOUT_BACKENDS = ("seq", "batched_eager", "piecewise_graph", "native_train")

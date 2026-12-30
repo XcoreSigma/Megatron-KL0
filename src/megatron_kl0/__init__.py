@@ -1,4 +1,4 @@
-"""megatron_kl0: Single-framework Megatron strict KL0, deterministic backward, and dual-cache rollout."""
+"""Unified Megatron training and inference for bit-exact on-policy RL."""
 from __future__ import annotations
 
 from megatron_kl0.config import KL0Config, parse_bool_env
