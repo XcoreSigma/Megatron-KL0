@@ -158,8 +158,8 @@ bash scripts/run_e2e.sh
 
 The default high-performance homogeneous preset (`KL0_PRESET=default`) enables
 regular DeepEP dispatch/combine (`MOE_DISPATCHER=deepep`) and DeepGEMM BF16
-contiguous expert forward (`MOE_EXPERT_GEMM=deepgemm`, with backward remaining
-on Transformer Engine). The compatibility preset (`KL0_PRESET=compat`) and the
+expert forward (`MOE_EXPERT_GEMM=deepgemm`). Transformer Engine (TE)
+handles the backward pass. The compatibility preset (`KL0_PRESET=compat`) and the
 `native_train` baseline default to `MOE_DISPATCHER=alltoall` and
 `MOE_EXPERT_GEMM=te`.
 
@@ -173,15 +173,15 @@ Both switches work independently and honor single-flag overrides:
   or if the model was built with a different dispatcher. To switch to standard
   all-to-all without silent fallback, set `MOE_DISPATCHER=alltoall` (or
   `KL0_PRESET=compat`).
-- `MOE_EXPERT_GEMM=deepgemm` runs BF16 expert forward passes with DeepGEMM
-  grouped GEMM while keeping backward passes on TE: contiguous 128-row grouped
-  GEMM for training and large-batch prefill, plus small-batch eval masked
-  grouped GEMM (`MEGATRON_KL0_DEEPGEMM_MASKED_EVAL=1`, static buckets
-  `{64, 128, 256}` up to `MEGATRON_KL0_DEEPGEMM_MASKED_MAX_TOKENS=256`, zero
-  host sync and zero 128-row padding bloat) during decode. It requires SM90+
-  (Hopper/H200), `deep_gemm`, and 128-row-aligned training/rollout padding; the
-  `native_train` baseline requires `MOE_EXPERT_GEMM=te`. If `deep_gemm` or SM90+
-  hardware is unavailable, set `MOE_EXPERT_GEMM=te` (or `KL0_PRESET=compat`).
+- `MOE_EXPERT_GEMM=deepgemm` requires SM90+ hardware and `deep_gemm`.
+  Training and large prefill batches use contiguous grouped GEMM with
+  128-row alignment. Eligible evaluation batches with up to 256 local routed
+  rows use masked grouped GEMM in 64, 128 or 256-row buckets. This avoids
+  copying expert counts to the host for padding. Check
+  `eval.deepgemm_masked_forward` in the backend counters to verify use.
+  Set `MEGATRON_KL0_DEEPGEMM_MASKED_MAX_TOKENS` to lower the threshold or
+  `MEGATRON_KL0_DEEPGEMM_MASKED_EVAL=0` to use contiguous GEMM throughout.
+  Use `MOE_EXPERT_GEMM=te` for `native_train` or when DeepGEMM is unavailable.
 - **Piecewise MoE static sub-graph capture (`MEGATRON_KL0_GRAPH_MOE_STATIC=1`)**:
   In `PiecewiseGraphDecoder`, static-shape MoE sub-steps (`shared_experts_compute`,
   `route`, and post-combine `shared_expert_output` addition) are captured inside

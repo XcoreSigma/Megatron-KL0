@@ -32,6 +32,8 @@ def install_fast(
     _buf_cache: dict[tuple, torch.Tensor] = {}
 
     def _get_zero_buf(key, shape, dtype, device):
+        if device.type == "cuda":
+            key = (key, device, torch.cuda.current_stream(device).cuda_stream)
         buf = _buf_cache.get(key)
         if (
             buf is None

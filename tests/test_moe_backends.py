@@ -1371,6 +1371,23 @@ class TestStage2MaskedAndGraphMoEStaticCPU(unittest.TestCase):
 
 @unittest.skipUnless(_has_cuda_and_deep_gemm(), "CUDA + deep_gemm required for real masked GPU bit-exactness test")
 class TestStage2MaskedDeepGemmGPU(unittest.TestCase):
+    def test_masked_scratch_reused_only_within_stream(self):
+        import torch
+        from megatron_kl0.kernels.deepgemm_moe import DeepGemmExpertController
+
+        ctrl = DeepGemmExpertController.__new__(DeepGemmExpertController)
+        ctrl._masked_buffers = {}
+        device = torch.device("cuda:0")
+        def buffers():
+            return ctrl._get_masked_buffers(device, 8, 64, 256, 256, 128, 256)
+        original = buffers()
+        other = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(other):
+            independent = buffers()
+            self.assertIs(independent, buffers())
+        self.assertIs(original, buffers())
+        self.assertTrue(all(x.data_ptr() != y.data_ptr() for x, y in zip(original, independent)))
+
     def test_real_masked_vs_contiguous_zero_bit_diff_and_live_updates(self):
         import deep_gemm
         import torch

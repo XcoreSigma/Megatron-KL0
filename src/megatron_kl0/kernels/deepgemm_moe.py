@@ -839,7 +839,10 @@ class DeepGemmExpertController:
         fc2_in: int,
         h_out: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        key = (str(device), local_e, max_m, h_in, fc1_out, fc2_in, h_out)
+        # A later decode on another stream can start before FC2 and gather
+        # have finished reading the previous batch's scratch tensors.
+        stream = torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else None
+        key = (str(device), stream, local_e, max_m, h_in, fc1_out, fc2_in, h_out)
         bufs = self._masked_buffers.get(key)
         if bufs is None:
             # Allocate once with zeros so unused rows never contain NaN/Inf; no per-step zeroing needed.
