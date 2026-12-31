@@ -162,6 +162,9 @@ def configure_deepgemm_jit_cache(
 
     if set_env:
         os.environ[DEEPGEMM_CACHE_DIR_ENV] = str(target)
+        # Keep SGLang's deep_gemm_wrapper aligned when transitively imported (e.g. via slime/Ray),
+        # since sglang sets DG_JIT_CACHE_DIR = SGLANG_DG_CACHE_DIR on import.
+        os.environ["SGLANG_DG_CACHE_DIR"] = str(target)
 
     return {
         "path": str(target),

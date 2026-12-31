@@ -265,12 +265,14 @@ class TestConfigAndIntegrity(unittest.TestCase):
                 self.assertEqual(info["mode"], "explicit")
                 self.assertTrue(info["reusable"])
                 self.assertEqual(Path(os.environ["DG_JIT_CACHE_DIR"]).resolve(), explicit.resolve())
+                self.assertEqual(Path(os.environ["SGLANG_DG_CACHE_DIR"]).resolve(), explicit.resolve())
                 self.assertTrue(explicit.is_dir())
 
             # 2. Unset DG_JIT_CACHE_DIR in reuse mode uses XDG_CACHE_HOME/megatron-kl0/deepgemm_jit.
             xdg = td_path / "xdg"
             with patch.dict(os.environ, {"XDG_CACHE_HOME": str(xdg)}, clear=False):
                 os.environ.pop("DG_JIT_CACHE_DIR", None)
+                os.environ.pop("SGLANG_DG_CACHE_DIR", None)
                 os.environ.pop("MEGATRON_KL0_DEEPGEMM_CACHE_MODE", None)
                 info = configure_deepgemm_jit_cache()
                 expected = (xdg / "megatron-kl0" / "deepgemm_jit").resolve()
@@ -278,6 +280,7 @@ class TestConfigAndIntegrity(unittest.TestCase):
                 self.assertEqual(info["mode"], "default_reusable")
                 self.assertTrue(info["reusable"])
                 self.assertEqual(Path(os.environ["DG_JIT_CACHE_DIR"]).resolve(), expected)
+                self.assertEqual(Path(os.environ["SGLANG_DG_CACHE_DIR"]).resolve(), expected)
 
             # 3. Isolated mode with unset DG_JIT_CACHE_DIR creates a fresh 0o700 dir under isolated_root.
             iso_root = td_path / "run_iso"
