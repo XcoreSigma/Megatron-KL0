@@ -23,11 +23,39 @@ ENGINE_MODE = "single"
 
 
 VALID_ROLLOUT_BACKENDS = ("seq", "batched_eager", "piecewise_graph", "native_train")
+VALID_MOE_DISPATCHERS = ("alltoall", "deepep")
+VALID_MOE_EXPERT_GEMMS = ("te", "deepgemm")
 
 
 def normalize_rollout_backend(raw: str) -> str:
     """Normalize a rollout backend name."""
     return raw.strip().lower()
+
+
+def normalize_moe_dispatcher(raw: str) -> str:
+    """Normalize a Megatron MoE token dispatcher backend name."""
+    return raw.strip().lower()
+
+
+def normalize_moe_expert_gemm(raw: str) -> str:
+    """Normalize a Megatron MoE expert forward GEMM backend name."""
+    return raw.strip().lower()
+
+
+def megatron_dispatcher_args(moe_dispatcher: str) -> tuple[str, ...]:
+    """Return pre-model-construction Megatron CLI flags for ``moe_dispatcher``."""
+    name = normalize_moe_dispatcher(moe_dispatcher)
+    if name == "alltoall":
+        return ("--moe-token-dispatcher-type", "alltoall")
+    if name == "deepep":
+        return (
+            "--moe-token-dispatcher-type",
+            "flex",
+            "--moe-enable-deepep",
+            "--moe-flex-dispatcher-backend",
+            "deepep",
+        )
+    raise ValueError(f"Unsupported moe_dispatcher: {moe_dispatcher!r} (expected one of {VALID_MOE_DISPATCHERS})")
 
 
 @dataclass(frozen=True)
@@ -88,6 +116,12 @@ class KL0Config:
     # Appended after legacy fields to preserve positional-argument compatibility.
     pin_fla_autotune: bool = True
 
+    # Independently toggleable MoE token dispatcher ("alltoall" or "deepep") and
+    # expert forward GEMM backend ("te" or "deepgemm"; backward always stays on TE).
+    # Appended after pin_fla_autotune to preserve positional-argument compatibility.
+    moe_dispatcher: str = "alltoall"
+    moe_expert_gemm: str = "te"
+
     def validate(self) -> "KL0Config":
         if self.dsa_backward not in ("persistent", "blocked", "atomic"):
             raise ValueError(f"Unsupported dsa_backward: {self.dsa_backward}")
@@ -97,10 +131,31 @@ class KL0Config:
             raise ValueError(f"Unsupported rollout_moe_pad: {self.rollout_moe_pad}")
         if self.rollout_backend not in VALID_ROLLOUT_BACKENDS:
             raise ValueError(f"Unsupported rollout_backend: {self.rollout_backend}")
+        if self.moe_dispatcher not in VALID_MOE_DISPATCHERS:
+            raise ValueError(
+                f"Unsupported moe_dispatcher: {self.moe_dispatcher!r} (expected one of {VALID_MOE_DISPATCHERS})"
+            )
+        if self.moe_expert_gemm not in VALID_MOE_EXPERT_GEMMS:
+            raise ValueError(
+                f"Unsupported moe_expert_gemm: {self.moe_expert_gemm!r} (expected one of {VALID_MOE_EXPERT_GEMMS})"
+            )
         if self.cache_tile <= 0:
             raise ValueError(f"cache_tile must be positive, got {self.cache_tile}")
         if self.moe_capacity_rows <= 0:
             raise ValueError(f"moe_capacity_rows must be positive, got {self.moe_capacity_rows}")
+        if self.moe_expert_gemm == "deepgemm":
+            if self.train_moe_pad == "native" or self.rollout_moe_pad == "native":
+                raise ValueError(
+                    "moe_expert_gemm='deepgemm' requires 128-row-aligned MoE padding "
+                    f"(train_moe_pad={self.train_moe_pad!r}, rollout_moe_pad={self.rollout_moe_pad!r} cannot be 'native')"
+                )
+            if (self.train_moe_pad in ("fixed", "cap512") or self.rollout_moe_pad in ("fixed", "cap512")) and (
+                self.moe_capacity_rows % 128 != 0
+            ):
+                raise ValueError(
+                    "moe_expert_gemm='deepgemm' with fixed/cap512 padding requires moe_capacity_rows "
+                    f"divisible by 128, got {self.moe_capacity_rows}"
+                )
         if self.mem_fraction is not None and not (0.0 < self.mem_fraction <= 1.0):
             raise ValueError(f"mem_fraction must be in (0, 1], got {self.mem_fraction}")
         return self
@@ -145,6 +200,10 @@ class KL0Config:
         rollout_backend = normalize_rollout_backend(raw_backend) if raw_backend else default_backend
         raw_mem = os.getenv("MEM_FRACTION", "").strip()
         mem_fraction = float(raw_mem) if raw_mem else base.mem_fraction
+        raw_dispatcher = os.getenv("MOE_DISPATCHER", "").strip()
+        moe_dispatcher = normalize_moe_dispatcher(raw_dispatcher) if raw_dispatcher else base.moe_dispatcher
+        raw_expert_gemm = os.getenv("MOE_EXPERT_GEMM", "").strip()
+        moe_expert_gemm = normalize_moe_expert_gemm(raw_expert_gemm) if raw_expert_gemm else base.moe_expert_gemm
         return cls(
             dsa_backward=os.getenv("DSA_BACKEND", base.dsa_backward),
             persistent_ctas=int(os.getenv("PERSISTENT_CTAS", str(base.persistent_ctas))),
@@ -153,6 +212,8 @@ class KL0Config:
             check_dsa_indices=parse_bool_env("CHECK_DSA_INDICES", base.check_dsa_indices),
             causal_kda=parse_bool_env("CAUSAL_DIAG", base.causal_kda),
             pin_fla_autotune=parse_bool_env("PIN_FLA_AUTOTUNE", base.pin_fla_autotune),
+            moe_dispatcher=moe_dispatcher,
+            moe_expert_gemm=moe_expert_gemm,
             stable_dsa_index=parse_bool_env("STABLE_IX", base.stable_dsa_index),
             tiled_linear=parse_bool_env("TILED", base.tiled_linear),
             tiled_mhc=parse_bool_env("MHC_TILES", base.tiled_mhc),

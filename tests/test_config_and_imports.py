@@ -22,6 +22,8 @@ class TestConfigAndIntegrity(unittest.TestCase):
         self.assertTrue(cfg.fast_moe_pad)
         self.assertTrue(cfg.piecewise_graph_decode)
         self.assertTrue(cfg.moe_mask_dummy)
+        self.assertEqual(cfg.moe_dispatcher, "alltoall")
+        self.assertEqual(cfg.moe_expert_gemm, "te")
 
     def test_legacy_positional_argument_order_preserved(self):
         # Positional construction from a363422 must keep all legacy slots intact
@@ -69,7 +71,10 @@ class TestConfigAndIntegrity(unittest.TestCase):
         ]
         actual_names = [f.name for f in fields(KL0Config)]
         self.assertEqual(actual_names[: len(legacy_prefix)], legacy_prefix)
-        self.assertEqual(actual_names[len(legacy_prefix) :], ["pin_fla_autotune"])
+        self.assertEqual(
+            actual_names[len(legacy_prefix) :],
+            ["pin_fla_autotune", "moe_dispatcher", "moe_expert_gemm"],
+        )
 
     def test_env_overrides(self):
         env = {
@@ -85,6 +90,8 @@ class TestConfigAndIntegrity(unittest.TestCase):
             "PIECEWISE_GRAPH": "0",
             "FAST_MOE_PAD": "0",
             "MOE_MASK_DUMMY": "0",
+            "MOE_DISPATCHER": "DeepEP",
+            "MOE_EXPERT_GEMM": "DeepGEMM",
         }
         with patch.dict(os.environ, env, clear=False):
             cfg = KL0Config.from_env()
@@ -100,6 +107,8 @@ class TestConfigAndIntegrity(unittest.TestCase):
         self.assertFalse(cfg.piecewise_graph_decode)
         self.assertFalse(cfg.fast_moe_pad)
         self.assertFalse(cfg.moe_mask_dummy)
+        self.assertEqual(cfg.moe_dispatcher, "deepep")
+        self.assertEqual(cfg.moe_expert_gemm, "deepgemm")
 
     def test_presets_and_env(self):
         default_cfg = KL0Config.preset("default")
@@ -153,6 +162,16 @@ class TestConfigAndIntegrity(unittest.TestCase):
             KL0Config(rollout_backend="bad").validate()
         with self.assertRaises(ValueError):
             KL0Config(mem_fraction=1.5).validate()
+        with self.assertRaises(ValueError):
+            KL0Config(moe_dispatcher="hybridep").validate()
+        with self.assertRaises(ValueError):
+            KL0Config(moe_expert_gemm="cutlass").validate()
+        with self.assertRaises(ValueError):
+            KL0Config(moe_expert_gemm="deepgemm", train_moe_pad="native").validate()
+        with self.assertRaises(ValueError):
+            KL0Config(moe_expert_gemm="deepgemm", rollout_moe_pad="native").validate()
+        with self.assertRaises(ValueError):
+            KL0Config(moe_expert_gemm="deepgemm", train_moe_pad="fixed", moe_capacity_rows=100).validate()
 
     def test_all_python_sources_parse_cleanly(self):
         repo_root = Path(__file__).resolve().parent.parent

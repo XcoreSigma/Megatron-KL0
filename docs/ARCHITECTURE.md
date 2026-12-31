@@ -54,10 +54,10 @@ Layer 1 (Audit):             audit/{hashing, kl0}.py
 Layer 2 (Integrations):      integrations/{glm5, slime, megatron}.py
 Layer 3 (Kernels):           kernels/{persistent_bwd, persistent_dsa, private_bwd,
                                       blocked_dsa, causal_kda, fast_dsa, sparse_order,
-                                      fast_mhc, det_logprob}.py
+                                      fast_mhc, det_logprob, deepgemm_moe}.py
 Layer 4 (Determinism):       determinism/{tiled, mhc_tiles, router_tiles, indexer_tiles,
                                           fixed_moe, fast_moe_pad, dynamic_rows, triton_pin,
-                                          fla_autotune}.py
+                                          fla_autotune, moe_backends}.py
 Layer 5 (Rollout):           rollout/{backends, continuous, graph_decode, sampling,
                                       flex_rollout}.py
                              rollout/cache/{dsa_cache, dsa_pools, compact_dsa, kda_cache,
@@ -114,10 +114,12 @@ Key structural invariants:
    - `fast_mhc.py` fuses the 20-iteration Sinkhorn loop and 4-stream combine/mix into single Triton launches (6.5× faster) with exact row independence across train and eval.
    - `dynamic_rows.py` is retained as an alternative that pads only during decode when total response budget is known.
 
-5. **MoE Expert Row Alignment (`determinism/fixed_moe.py`, `determinism/fast_moe_pad.py`)**
+5. **MoE Expert Row Alignment & Optional MoE Backends (`determinism/fixed_moe.py`, `determinism/fast_moe_pad.py`, `determinism/moe_backends.py`, `kernels/deepgemm_moe.py`)**
    - Native unpadded `TEGroupedMLP` causes logprob mismatches during rollout.
    - Rollout uses `MOE_PAD=active` (skip empty experts, round non-empty up to 128-multiples); training uses `TRAIN_PAD=floor` (non-empty `>=256`, 128-multiple, avoiding FC2 `dgrad` mismatch at 128-row groups on H200).
    - `fast_moe_pad.py` eliminates autograd and `sizes.tolist()` D2H sync overhead on the eval decode path while preserving `ROW_STATS` telemetry when enabled.
+   - `moe_backends.py` enforces pre-construction dispatcher verification (`verify_moe_dispatcher`, supporting `MOE_DISPATCHER=alltoall` default and `MOE_DISPATCHER=deepep` MCore flex regular `_DeepepManager` with fail-closed checks against fake activation or mismatched built models) and provides reversible runtime telemetry (`MoEBackendObserver`). `batched_cache_v2.py` preserves and slices optional `padding_mask` across sequence/batch-first layouts for `MoEFlexTokenDispatcher`.
+   - `deepgemm_moe.py` (`MOE_EXPERT_GEMM=deepgemm`, default `te`) installs a scoped, ref-counted, rollback-safe forward adapter on the target model's `TEGroupedMLP.{linear_fc1,linear_fc2}` using `deep_gemm.m_grouped_bf16_gemm_nt_contiguous` (backward always remains on native TE), zero-copy forward/reverse-contiguous weight views (live optimizer updates visible; fresh uncached copy when non-contiguous), and per-`(device, stream)` event-guarded ID staging rings (`ExpertIdBuilder`).
 
 6. **Logprob & Output-Layer Training Acceleration (`training/resp_logprob.py`, `training/sparse_output.py`, `kernels/det_logprob.py`)**
    - **Response log probabilities (`resp_logprob.py`)**: Slices logits to response rows only and skips redundant TP=1 `_maybe_all_reduce`, cutting 2K+16 training latency from 2,472.4 ms to 450.1 ms.

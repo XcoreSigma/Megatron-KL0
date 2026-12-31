@@ -1,0 +1,881 @@
+"""Positive and negative CPU + GPU tests for DeepEP dispatcher verification and DeepGEMM expert forward."""
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+from megatron_kl0 import (
+    KL0Config,
+    KL0Engine,
+    RuntimeContext,
+    VALID_MOE_DISPATCHERS,
+    VALID_MOE_EXPERT_GEMMS,
+    megatron_dispatcher_args,
+)
+from megatron_kl0.determinism.moe_backends import MoEBackendObserver, verify_moe_dispatcher
+
+
+def _has_torch() -> bool:
+    return importlib.util.find_spec("torch") is not None
+
+
+def _has_cuda_and_deep_gemm() -> bool:
+    if not _has_torch() or importlib.util.find_spec("deep_gemm") is None:
+        return False
+    import torch
+
+    return bool(torch.cuda.is_available())
+
+
+class _FakeAlltoAllDispatcher:
+    def __init__(self, *, cfg=None, comm_manager=None):
+        self.config = cfg
+        self._comm_manager = comm_manager
+        self.dispatch_calls = 0
+        self.combine_calls = 0
+
+    def token_dispatch(self, *a, **kw):
+        self.dispatch_calls += 1
+        return a
+
+    def token_combine(self, *a, **kw):
+        self.combine_calls += 1
+        return a
+
+
+_FakeAlltoAllDispatcher.__name__ = "MoEAlltoAllTokenDispatcher"
+
+
+class _DeepepManager:
+    pass
+
+
+class _DeepepV2Manager:
+    pass
+
+
+class _HybridEPManager:
+    pass
+
+
+class _FakeFlexDispatcher:
+    def __init__(self, *, cfg=None, comm_manager=None):
+        self.config = cfg
+        self._comm_manager = comm_manager
+        self.dispatch_calls = 0
+        self.combine_calls = 0
+
+    def token_dispatch(self, *a, **kw):
+        self.dispatch_calls += 1
+        return a
+
+    def token_combine(self, *a, **kw):
+        self.combine_calls += 1
+        return a
+
+
+_FakeFlexDispatcher.__name__ = "MoEFlexTokenDispatcher"
+
+
+class _FakeMoELayer:
+    def __init__(self, token_dispatcher, *, training: bool = True):
+        self.token_dispatcher = token_dispatcher
+        self.training = training
+        self.experts = types.SimpleNamespace(linear_fc1=object(), linear_fc2=object())
+
+
+class _FakeModelWithMoE:
+    def __init__(self, layers, *, training: bool = True):
+        self._layers = list(layers)
+        self.training = training
+
+    def modules(self):
+        return [self, *self._layers]
+
+
+class TestMoEBackendConfigAndScripts(unittest.TestCase):
+    def test_dispatcher_args_and_constants(self):
+        self.assertEqual(VALID_MOE_DISPATCHERS, ("alltoall", "deepep"))
+        self.assertEqual(VALID_MOE_EXPERT_GEMMS, ("te", "deepgemm"))
+        self.assertEqual(
+            megatron_dispatcher_args("alltoall"),
+            ("--moe-token-dispatcher-type", "alltoall"),
+        )
+        self.assertEqual(
+            megatron_dispatcher_args("DeepEP"),
+            (
+                "--moe-token-dispatcher-type",
+                "flex",
+                "--moe-enable-deepep",
+                "--moe-flex-dispatcher-backend",
+                "deepep",
+            ),
+        )
+        with self.assertRaises(ValueError):
+            megatron_dispatcher_args("deepepv2")
+
+    def test_launch_scripts_four_arms_and_rejection(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin = td_path / "bin"
+            fake_bin.mkdir()
+            torchrun_stub = fake_bin / "torchrun"
+            torchrun_stub.write_text(
+                "#!/bin/bash\n"
+                "echo MOE_DISPATCHER=${MOE_DISPATCHER-<UNSET>}\n"
+                "echo MOE_EXPERT_GEMM=${MOE_EXPERT_GEMM-<UNSET>}\n"
+                "echo ARGS=$*\n"
+            )
+            torchrun_stub.chmod(0o755)
+
+            base_env = {
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "HF_CHECKPOINT": str(td_path / "hf"),
+                "PROMPT_DATA": str(td_path / "prompts.jsonl"),
+                "GPUS": "0,1,2,3",
+            }
+
+            for script_name in ("run_e2e.sh", "run_kl0.sh"):
+                script = repo_root / "scripts" / script_name
+                # Default arm stays alltoall + te.
+                env_default = dict(base_env, RUN_DIR=str(td_path / f"{script_name}_default"))
+                out = subprocess.check_output(["bash", str(script)], env=env_default, text=True)
+                parsed = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+                self.assertEqual(parsed["MOE_DISPATCHER"], "alltoall")
+                self.assertEqual(parsed["MOE_EXPERT_GEMM"], "te")
+                self.assertIn("--moe-token-dispatcher-type alltoall", parsed["ARGS"])
+                self.assertNotIn("--moe-enable-deepep", parsed["ARGS"])
+
+                # All 4 combinations pass exact dispatcher CLI flags & env vars.
+                for disp in ("alltoall", "deepep"):
+                    for gemm in ("te", "deepgemm"):
+                        env_arm = dict(
+                            base_env,
+                            RUN_DIR=str(td_path / f"{script_name}_{disp}_{gemm}"),
+                            MOE_DISPATCHER=disp,
+                            MOE_EXPERT_GEMM=gemm,
+                        )
+                        out_arm = subprocess.check_output(["bash", str(script)], env=env_arm, text=True)
+                        p_arm = dict(line.split("=", 1) for line in out_arm.splitlines() if "=" in line)
+                        self.assertEqual(p_arm["MOE_DISPATCHER"], disp)
+                        self.assertEqual(p_arm["MOE_EXPERT_GEMM"], gemm)
+                        if disp == "deepep":
+                            self.assertIn(
+                                "--moe-token-dispatcher-type flex --moe-enable-deepep --moe-flex-dispatcher-backend deepep",
+                                p_arm["ARGS"],
+                            )
+                        else:
+                            self.assertIn("--moe-token-dispatcher-type alltoall", p_arm["ARGS"])
+
+                # Invalid values fail closed before torchrun.
+                bad_d = subprocess.run(
+                    ["bash", str(script)],
+                    env=dict(base_env, RUN_DIR=str(td_path / f"{script_name}_bad_d"), MOE_DISPATCHER="hybridep"),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(bad_d.returncode, 0)
+                self.assertIn("Unsupported MOE_DISPATCHER", bad_d.stderr)
+
+                bad_g = subprocess.run(
+                    ["bash", str(script)],
+                    env=dict(base_env, RUN_DIR=str(td_path / f"{script_name}_bad_g"), MOE_EXPERT_GEMM="triton"),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(bad_g.returncode, 0)
+                self.assertIn("Unsupported MOE_EXPERT_GEMM", bad_g.stderr)
+
+
+class TestDispatcherVerificationAndObserver(unittest.TestCase):
+    def _fake_deep_ep_mod(self):
+        mod = types.ModuleType("deep_ep")
+
+        class _Buffer:
+            def dispatch(self, *a, **kw):
+                return "ep_dispatch"
+
+            def combine(self, *a, **kw):
+                return "ep_combine"
+
+            def low_latency_dispatch(self, *a, **kw):
+                return "ll_dispatch"
+
+            def low_latency_combine(self, *a, **kw):
+                return "ll_combine"
+
+        mod.Buffer = _Buffer
+        return mod
+
+    def test_verify_alltoall_and_deepep_positive_and_negative(self):
+        a2a_cfg = types.SimpleNamespace(moe_token_dispatcher_type="alltoall", moe_enable_deepep=False)
+        a2a_model = _FakeModelWithMoE([_FakeMoELayer(_FakeAlltoAllDispatcher(cfg=a2a_cfg))])
+        res_a = verify_moe_dispatcher(a2a_model, "alltoall", args=a2a_cfg)
+        self.assertTrue(res_a["verified"])
+        self.assertEqual(res_a["dispatcher"], "alltoall")
+        self.assertEqual(res_a["moe_layers"], 1)
+
+        ep_cfg = types.SimpleNamespace(
+            moe_token_dispatcher_type="flex",
+            moe_enable_deepep=True,
+            moe_flex_dispatcher_backend="deepep",
+        )
+        ep_model = _FakeModelWithMoE([_FakeMoELayer(_FakeFlexDispatcher(cfg=ep_cfg, comm_manager=_DeepepManager()))])
+        with patch.dict(sys.modules, {"deep_ep": self._fake_deep_ep_mod()}):
+            res_ep = verify_moe_dispatcher(ep_model, "deepep", args=ep_cfg)
+        self.assertTrue(res_ep["verified"])
+        self.assertEqual(res_ep["dispatcher"], "deepep")
+        self.assertEqual(res_ep["comm_managers"], ["_DeepepManager"])
+
+        # Negative 1: asking deepep on AlltoAll model fails closed (no fake activation).
+        with self.assertRaisesRegex(RuntimeError, "MoEFlexTokenDispatcher"):
+            verify_moe_dispatcher(a2a_model, "deepep", check_deep_ep_import=False)
+
+        # Negative 2: asking alltoall on Flex/DeepEP model fails closed (no silent mismatch).
+        with self.assertRaisesRegex(RuntimeError, "MOE_DISPATCHER=alltoall mismatch"):
+            verify_moe_dispatcher(ep_model, "alltoall")
+
+        # Negative 3: wrong flex comm manager (_DeepepV2Manager / _HybridEPManager / None) fails closed.
+        for bad_cm in (_DeepepV2Manager(), _HybridEPManager(), None):
+            bad_model = _FakeModelWithMoE([_FakeMoELayer(_FakeFlexDispatcher(cfg=ep_cfg, comm_manager=bad_cm))])
+            with self.assertRaisesRegex(RuntimeError, "_DeepepManager"):
+                verify_moe_dispatcher(bad_model, "deepep", check_deep_ep_import=False)
+
+        # Negative 4: 0 MoE layers with deepep fails closed.
+        dense_model = _FakeModelWithMoE([])
+        with self.assertRaisesRegex(RuntimeError, "found 0"):
+            verify_moe_dispatcher(dense_model, "deepep", check_deep_ep_import=False)
+        self.assertEqual(verify_moe_dispatcher(dense_model, "alltoall")["moe_layers"], 0)
+
+        # Negative 5: args mismatch fails closed before model pass.
+        with self.assertRaisesRegex(RuntimeError, "pre-construction Megatron args"):
+            verify_moe_dispatcher(ep_model, "deepep", args=a2a_cfg, check_deep_ep_import=False)
+        with self.assertRaisesRegex(RuntimeError, "conflicts with built Megatron args"):
+            verify_moe_dispatcher(a2a_model, "alltoall", args=ep_cfg)
+
+        # Negative 6: missing deep_ep module fails closed when check_deep_ep_import=True.
+        with patch.dict(sys.modules, {"deep_ep": None}):
+            with self.assertRaisesRegex(RuntimeError, "deep_ep"):
+                verify_moe_dispatcher(ep_model, "deepep", args=ep_cfg, check_deep_ep_import=True)
+
+    def test_kl0_engine_passes_ctx_args_to_install_kl0(self):
+        fake_args = types.SimpleNamespace(moe_token_dispatcher_type="alltoall")
+        model = _FakeModelWithMoE([])
+        ctx = RuntimeContext(
+            rank=0,
+            local_rank=0,
+            world_size=1,
+            run_dir=Path("/tmp/kl0_args_test"),
+            args=fake_args,
+            models=[model],
+            model=model,
+            optimizer=None,
+            scheduler=None,
+            model_config=None,
+            sm=None,
+            data_iterator_cls=None,
+            get_tokenizer=None,
+            dsa_bwd_calls=[],
+            dsa_bwd_kernel=None,
+            _hash_stage=None,
+        )
+        cfg = KL0Config(moe_dispatcher="deepep")
+        engine = KL0Engine(ctx, cfg)
+        with patch("megatron_kl0.engine.install_kl0") as mock_install:
+            engine.open()
+            mock_install.assert_called_once_with(
+                model,
+                cfg,
+                kda_cache_dir=Path("/tmp/kl0_args_test/kda0"),
+                pin_config_dir=None,
+                args=fake_args,
+            )
+
+    def test_moe_backend_observer_counts_and_uninstall(self):
+        ep_cfg = types.SimpleNamespace(
+            moe_token_dispatcher_type="flex",
+            moe_enable_deepep=True,
+            moe_flex_dispatcher_backend="deepep",
+        )
+        td = _FakeFlexDispatcher(cfg=ep_cfg, comm_manager=_DeepepManager())
+        layer = _FakeMoELayer(td, training=False)
+        model = _FakeModelWithMoE([layer], training=False)
+        deep_ep_mod = self._fake_deep_ep_mod()
+        orig_ep_dispatch = deep_ep_mod.Buffer.dispatch
+
+        gl_mod = types.SimpleNamespace(general_grouped_gemm=lambda *a, **kw: "te")
+        orig_ggg = gl_mod.general_grouped_gemm
+        cfg = KL0Config(moe_dispatcher="deepep", moe_expert_gemm="te")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            obs = MoEBackendObserver(
+                model,
+                cfg,
+                evidence_dir=Path(tmpdir),
+                grouped_linear_module=gl_mod,
+                deep_ep_module=deep_ep_mod,
+                rank=3,
+            )
+            with obs:
+                td.token_dispatch("x")
+                deep_ep_mod.Buffer().dispatch("x")
+                gl_mod.general_grouped_gemm(single_output=True, layout="TN", grad=False)
+                td.token_combine("x")
+                deep_ep_mod.Buffer().combine("x")
+
+                layer.training = True
+                model.training = True
+                gl_mod.general_grouped_gemm(single_output=True, layout="TN", grad=False)
+                gl_mod.general_grouped_gemm(single_output=False, layout="NN", grad=True)
+
+                snap = obs.snapshot()
+                self.assertEqual(snap["rank"], 3)
+                self.assertEqual(snap["counts"]["eval.token_dispatch"], 1)
+                self.assertEqual(snap["counts"]["eval.token_combine"], 1)
+                self.assertEqual(snap["counts"]["eval.deepep_dispatch"], 1)
+                self.assertEqual(snap["counts"]["eval.deepep_combine"], 1)
+                self.assertEqual(snap["counts"]["eval.te_forward"], 1)
+                self.assertEqual(snap["counts"]["train.te_forward"], 1)
+                self.assertEqual(snap["counts"]["te_backward"], 1)
+
+            # Uninstall must restore all patched attributes cleanly and flush evidence JSON.
+            self.assertIs(deep_ep_mod.Buffer.dispatch, orig_ep_dispatch)
+            self.assertIs(gl_mod.general_grouped_gemm, orig_ggg)
+            self.assertNotIn("token_dispatch", td.__dict__)
+            self.assertTrue((Path(tmpdir) / "moe_backend_rank3.json").exists())
+
+
+@unittest.skipUnless(_has_torch(), "requires PyTorch")
+class TestPaddingMaskAndDeepGemmCPU(unittest.TestCase):
+    def test_slice_padding_mask_and_sliced_dp_alltoall_and_flex(self):
+        import torch
+
+        from megatron_kl0.rollout.cache.batched_cache_v2 import BatchedDualRolloutV2, _slice_padding_mask
+
+        # Direct helper tests: [1, tile] (batch-first), [tile, 1] (seq-first), [tile], None, invalid.
+        pm_bs = torch.arange(16).reshape(1, 16)
+        self.assertTrue(torch.equal(_slice_padding_mask(pm_bs, 16, 6, None), pm_bs[:, :6]))
+        idx = torch.tensor([1, 4, 9], dtype=torch.long)
+        self.assertTrue(torch.equal(_slice_padding_mask(pm_bs, 16, None, idx), torch.tensor([[1, 4, 9]])))
+
+        pm_sb = torch.arange(16).reshape(16, 1)
+        self.assertTrue(torch.equal(_slice_padding_mask(pm_sb, 16, 6, None), pm_sb[:6]))
+        self.assertTrue(torch.equal(_slice_padding_mask(pm_sb, 16, None, idx), torch.tensor([[1], [4], [9]])))
+
+        pm_1d = torch.arange(16)
+        self.assertTrue(torch.equal(_slice_padding_mask(pm_1d, 16, 5, None), pm_1d[:5]))
+        self.assertIsNone(_slice_padding_mask(None, 16, 5, None))
+        with self.assertRaises(ValueError):
+            _slice_padding_mask(torch.zeros(2, 5), 16, 4, None)
+
+        # End-to-end _install_moe_mask_hooks test on both AlltoAll (3-arg) and Flex (4-arg pos/kw).
+        a2a_seen = []
+
+        class _A2ADisp:
+            def dispatch_preprocess(self, hidden_states, routing_map, probs):
+                a2a_seen.append((hidden_states.shape, routing_map.shape, probs.shape))
+                return "a2a_ok"
+
+            def combine_postprocess(self, x):
+                return x
+
+        flex_seen = []
+
+        class _FlexDisp:
+            def dispatch_preprocess(self, hidden_states, routing_map, probs, padding_mask=None):
+                flex_seen.append(
+                    (
+                        hidden_states.shape,
+                        routing_map.shape,
+                        probs.shape,
+                        None if padding_mask is None else padding_mask.clone(),
+                    )
+                )
+                return "flex_ok"
+
+            def combine_postprocess(self, x):
+                return x
+
+        td_a2a = _A2ADisp()
+        td_flex = _FlexDisp()
+
+        cache = object.__new__(BatchedDualRolloutV2)
+        cache._mask_dummy = True
+        cache.batch_size = 4
+        cache.tile = 16
+        cache._in_decode = True
+        cache._active_slots = None
+        cache._active_slots_gpu = None
+        cache._orig_routes = []
+        cache.moe_layers = [
+            types.SimpleNamespace(token_dispatcher=td_a2a),
+            types.SimpleNamespace(token_dispatcher=td_flex),
+        ]
+        cache._install_moe_mask_hooks()
+
+        hs = torch.randn(16, 1, 8)
+        rm = torch.ones(16, 2, dtype=torch.bool)
+        pr = torch.ones(16, 2)
+        pm = torch.arange(16).reshape(1, 16)
+
+        # 1. AlltoAll 3-arg call during fixed decode slices to B=4 without passing padding_mask.
+        self.assertEqual(td_a2a.dispatch_preprocess(hs, rm, pr), "a2a_ok")
+        self.assertEqual(a2a_seen[-1], ((4, 1, 8), (4, 2), (4, 2)))
+
+        # 2. Flex 4-arg keyword & positional calls slice [1, 16] -> [1, 4].
+        self.assertEqual(td_flex.dispatch_preprocess(hs, rm, pr, padding_mask=pm), "flex_ok")
+        self.assertEqual(flex_seen[-1][0], (4, 1, 8))
+        self.assertTrue(torch.equal(flex_seen[-1][3], torch.tensor([[0, 1, 2, 3]])))
+
+        self.assertEqual(td_flex.dispatch_preprocess(hs, rm, pr, pm), "flex_ok")
+        self.assertTrue(torch.equal(flex_seen[-1][3], torch.tensor([[0, 1, 2, 3]])))
+
+        self.assertEqual(td_flex.dispatch_preprocess(hs, rm, pr, padding_mask=None), "flex_ok")
+        self.assertIsNone(flex_seen[-1][3])
+
+        # 3. Continuous batching active_slots=[2, 5, 11] selects exact columns.
+        cache._active_slots = [2, 5, 11]
+        cache._active_slots_gpu = None
+        td_flex.dispatch_preprocess(hs, rm, pr, padding_mask=pm)
+        self.assertEqual(flex_seen[-1][0], (3, 1, 8))
+        self.assertTrue(torch.equal(flex_seen[-1][3], torch.tensor([[2, 5, 11]])))
+
+        # 4. Duplicate positional + keyword padding_mask raises TypeError.
+        with self.assertRaises(TypeError):
+            td_flex.dispatch_preprocess(hs, rm, pr, pm, padding_mask=pm)
+
+        # 5. Prefill (_in_decode=False) passes full un-sliced tensors & mask.
+        cache._in_decode = False
+        td_flex.dispatch_preprocess(hs, rm, pr, padding_mask=pm)
+        self.assertEqual(flex_seen[-1][0], (16, 1, 8))
+        self.assertTrue(torch.equal(flex_seen[-1][3], pm))
+
+    def test_prepare_grouped_weights_zero_copy_live_update_and_non_stale_copy(self):
+        import torch
+
+        from megatron_kl0.kernels.deepgemm_moe import prepare_grouped_inputs, prepare_grouped_weights
+
+        cache = {}
+        from collections import OrderedDict
+
+        vc = OrderedDict()
+
+        # 1. Forward-contiguous weights -> zero-copy view_fwd, live mutation visible!
+        flat_fwd = torch.randn(4, 16, 32, dtype=torch.bfloat16)
+        ws_fwd = [flat_fwd[i] for i in range(4)]
+        packed_f, rev_f, kind_f = prepare_grouped_weights(ws_fwd, view_cache=vc)
+        self.assertEqual((rev_f, kind_f), (False, "view_fwd"))
+        self.assertEqual(packed_f.untyped_storage().data_ptr(), flat_fwd.untyped_storage().data_ptr())
+        ws_fwd[2].fill_(3.5)
+        packed_f2, _, _ = prepare_grouped_weights(ws_fwd, view_cache=vc)
+        self.assertIs(packed_f2, packed_f)
+        self.assertTrue(torch.equal(packed_f2[2], ws_fwd[2]))
+
+        # 2. Reverse-contiguous weights (Megatron DDP layout) -> zero-copy view_rev, live mutation visible!
+        flat_rev = torch.randn(4, 16, 32, dtype=torch.bfloat16)
+        ws_rev = [flat_rev[3 - i] for i in range(4)]
+        packed_r, rev_r, kind_r = prepare_grouped_weights(ws_rev, view_cache=vc)
+        self.assertEqual((rev_r, kind_r), (True, "view_rev"))
+        self.assertEqual(packed_r.untyped_storage().data_ptr(), flat_rev.untyped_storage().data_ptr())
+        # Expert i maps to index (G - 1 - i) in packed_r.
+        ws_rev[1].fill_(-2.25)
+        packed_r2, _, _ = prepare_grouped_weights(ws_rev, view_cache=vc)
+        self.assertIs(packed_r2, packed_r)
+        self.assertTrue(torch.equal(packed_r2[4 - 1 - 1], ws_rev[1]))
+
+        # 3. Non-contiguous weights -> fresh copy, NEVER cached so mutations are never stale!
+        ws_nc = [torch.randn(16, 32, dtype=torch.bfloat16) for _ in range(4)]
+        packed_c1, rev_c1, kind_c1 = prepare_grouped_weights(ws_nc, view_cache=vc)
+        self.assertEqual((rev_c1, kind_c1), (False, "copy"))
+        ws_nc[0].fill_(7.0)
+        packed_c2, rev_c2, kind_c2 = prepare_grouped_weights(ws_nc, view_cache=vc)
+        self.assertEqual((rev_c2, kind_c2), (False, "copy"))
+        self.assertTrue(torch.equal(packed_c2[0], ws_nc[0]))
+        self.assertFalse(torch.equal(packed_c1[0], packed_c2[0]))
+
+        # 4. prepare_grouped_inputs: contiguous view vs non-contiguous cat.
+        big_x = torch.randn(256, 32, dtype=torch.bfloat16)
+        x_v, xk_v = prepare_grouped_inputs(
+            [big_x[:128], big_x[128:128], big_x[128:]], [128, 0, 128], expected_k=32, expected_device=big_x.device
+        )
+        self.assertEqual(xk_v, "x_view")
+        self.assertEqual(x_v.untyped_storage().data_ptr(), big_x.untyped_storage().data_ptr())
+
+        x_c, xk_c = prepare_grouped_inputs(
+            [torch.randn(128, 32, dtype=torch.bfloat16), torch.randn(128, 32, dtype=torch.bfloat16)],
+            [128, 128],
+            expected_k=32,
+            expected_device=big_x.device,
+        )
+        self.assertEqual(xk_c, "x_cat")
+        self.assertEqual(tuple(x_c.shape), (256, 32))
+
+    def test_deepgemm_controller_scoping_backward_multi_install_and_rollback(self):
+        import torch
+
+        from megatron_kl0.kernels.deepgemm_moe import install_deepgemm_experts
+
+        te_calls = []
+        dg_calls = []
+
+        def _orig_ggg(ws, xs, outs, *a, **kw):
+            te_calls.append((kw.get("grad", False), kw.get("layout", "TN"), len(ws)))
+            outs[0].fill_(1.0)
+            return "te_out"
+
+        gl_mod = types.SimpleNamespace(general_grouped_gemm=_orig_ggg)
+
+        def _fake_dg(x, w, out, ids):
+            dg_calls.append((tuple(x.shape), tuple(w.shape), tuple(out.shape), ids.tolist()[:2]))
+            # Exact BF16 matmul reference using ids
+            for row in range(x.shape[0]):
+                e = int(ids[row].item())
+                out[row] = (x[row].float() @ w[e].float().t()).to(torch.bfloat16)
+
+        class _FakeGroupedLinear:
+            def __init__(self, weights):
+                self.weights = weights
+
+            def forward(self, xs, m_splits, *, single_output=True, use_bias=False, grad=False, layout="TN"):
+                total = sum(m_splits)
+                out = torch.empty((total, self.weights[0].shape[0]), dtype=torch.bfloat16)
+                gl_mod.general_grouped_gemm(
+                    self.weights,
+                    xs,
+                    [out],
+                    single_output=single_output,
+                    use_bias=use_bias,
+                    grad=grad,
+                    layout=layout,
+                    m_splits=m_splits,
+                )
+                return out
+
+        class _FakeTEGroupedMLP:
+            def __init__(self, ws1, ws2, *, fused=False, grouped_tensor=False, fp8=False):
+                self.training = False
+                self._with_fused_impl = fused
+                self._use_grouped_tensor = grouped_tensor
+                self.linear_fc1 = _FakeGroupedLinear(ws1)
+                self.linear_fc2 = _FakeGroupedLinear(ws2)
+                self.linear_fc1.fp8 = fp8
+
+        class _Model:
+            def __init__(self, mlps):
+                self._mlps = mlps
+
+            def modules(self):
+                return [self, *self._mlps]
+
+        flat_a = torch.randn(2, 16, 16, dtype=torch.bfloat16)
+        flat_b = torch.randn(2, 16, 16, dtype=torch.bfloat16)
+        mlp_a = _FakeTEGroupedMLP([flat_a[1], flat_a[0]], [flat_a[0], flat_a[1]])
+        mlp_b = _FakeTEGroupedMLP([flat_b[0], flat_b[1]], [flat_b[0], flat_b[1]])
+        model_a = _Model([mlp_a])
+        model_b = _Model([mlp_b])
+
+        x0 = torch.randn(128, 16, dtype=torch.bfloat16)
+        x1 = torch.randn(128, 16, dtype=torch.bfloat16)
+
+        # Install on model_a ONLY: model_a hits DeepGEMM, model_b stays on TE!
+        ctrl_a = install_deepgemm_experts(
+            model_a,
+            grouped_linear_module=gl_mod,
+            gemm_fn=_fake_dg,
+            te_grouped_mlp_cls=_FakeTEGroupedMLP,
+        )
+        out_a = mlp_a.linear_fc1.forward([x0, x1], [128, 128])
+        self.assertEqual(len(dg_calls), 1)
+        self.assertEqual(len(te_calls), 0)
+        # Reverse-contiguous ws1=[flat_a[1], flat_a[0]]: expert 0 -> id 1 (flat_a[1]), expert 1 -> id 0 (flat_a[0]).
+        expected_0 = (x0.float() @ flat_a[1].float().t()).to(torch.bfloat16)
+        self.assertTrue(torch.equal(out_a[:128], expected_0))
+
+        # Unscoped model_b MUST stay on native TE!
+        mlp_b.linear_fc1.forward([x0, x1], [128, 128])
+        self.assertEqual(len(dg_calls), 1)
+        self.assertEqual(len(te_calls), 1)
+
+        # Backward calls ALWAYS route to native TE (both inside scope and outside scope).
+        mlp_a.linear_fc1.forward([x0, x1], [128, 128], grad=True, layout="NN")
+        gl_mod.general_grouped_gemm(mlp_a.linear_fc1.weights, [x0, x1], [torch.empty(256, 16, dtype=torch.bfloat16)], grad=True, layout="NT", m_splits=[128, 128])
+        self.assertEqual(len(dg_calls), 1)
+        self.assertEqual(len(te_calls), 3)
+
+        # Fail closed (NO silent TE fallback) on bad preconditions!
+        with self.assertRaisesRegex(RuntimeError, "single_output=True"):
+            mlp_a.linear_fc1.forward([x0, x1], [128, 128], single_output=False)
+        with self.assertRaisesRegex(RuntimeError, "use_bias=True"):
+            mlp_a.linear_fc1.forward([x0, x1], [128, 128], use_bias=True)
+        with self.assertRaisesRegex(ValueError, "128-multiple"):
+            mlp_a.linear_fc1.forward([x0[:64], x1[:64]], [64, 64])
+        # Zero silent fallback: te_calls unchanged!
+        self.assertEqual(len(te_calls), 3)
+
+        # Double-install on same model_a fails closed.
+        with self.assertRaisesRegex(RuntimeError, "already installed"):
+            install_deepgemm_experts(
+                model_a,
+                grouped_linear_module=gl_mod,
+                gemm_fn=_fake_dg,
+                te_grouped_mlp_cls=_FakeTEGroupedMLP,
+            )
+
+        # Concurrent multi-model install + FIFO uninstall (uninstall a before b).
+        ctrl_b = install_deepgemm_experts(
+            model_b,
+            grouped_linear_module=gl_mod,
+            gemm_fn=_fake_dg,
+            te_grouped_mlp_cls=_FakeTEGroupedMLP,
+        )
+        mlp_b.linear_fc1.forward([x0, x1], [128, 128])
+        self.assertEqual(len(dg_calls), 2)
+
+        ctrl_a.uninstall()
+        # model_a is back on TE; model_b is still on DeepGEMM; global shim stays active.
+        self.assertNotIn("forward", mlp_a.linear_fc1.__dict__)
+        self.assertIsNot(gl_mod.general_grouped_gemm, _orig_ggg)
+        mlp_a.linear_fc1.forward([x0, x1], [128, 128])
+        self.assertEqual(len(te_calls), 4)
+        mlp_b.linear_fc1.forward([x0, x1], [128, 128])
+        self.assertEqual(len(dg_calls), 3)
+
+        ctrl_b.uninstall()
+        ctrl_b.uninstall()  # idempotent
+        self.assertIs(gl_mod.general_grouped_gemm, _orig_ggg)
+        self.assertNotIn("forward", mlp_b.linear_fc1.__dict__)
+
+        # Re-install after uninstall succeeds cleanly.
+        ctrl_a2 = install_deepgemm_experts(
+            model_a,
+            grouped_linear_module=gl_mod,
+            gemm_fn=_fake_dg,
+            te_grouped_mlp_cls=_FakeTEGroupedMLP,
+        )
+        mlp_a.linear_fc2.forward([x0, x1], [128, 128])
+        self.assertEqual(len(dg_calls), 4)
+        ctrl_a2.uninstall()
+        self.assertIs(gl_mod.general_grouped_gemm, _orig_ggg)
+
+        # Reject incompatible TEGroupedMLP configs (fused, grouped_tensor, fp8, 0 layers).
+        for bad_mlp in (
+            _FakeTEGroupedMLP([flat_a[0]], [flat_a[0]], fused=True),
+            _FakeTEGroupedMLP([flat_a[0]], [flat_a[0]], grouped_tensor=True),
+            _FakeTEGroupedMLP([flat_a[0]], [flat_a[0]], fp8=True),
+        ):
+            with self.assertRaises(RuntimeError):
+                install_deepgemm_experts(
+                    _Model([bad_mlp]),
+                    grouped_linear_module=gl_mod,
+                    gemm_fn=_fake_dg,
+                    te_grouped_mlp_cls=_FakeTEGroupedMLP,
+                )
+        with self.assertRaises(RuntimeError):
+            install_deepgemm_experts(
+                _Model([]),
+                grouped_linear_module=gl_mod,
+                gemm_fn=_fake_dg,
+                te_grouped_mlp_cls=_FakeTEGroupedMLP,
+            )
+
+        # Mid-install failure rollback: linear_fc2 raises on setattr after linear_fc1 wrapped.
+        class _ReadOnlyLinear(_FakeGroupedLinear):
+            def __setattr__(self, name, value):
+                if name == "forward":
+                    raise RuntimeError("read-only linear_fc2.forward")
+                super().__setattr__(name, value)
+
+        broken_mlp = _FakeTEGroupedMLP([flat_a[0]], [flat_a[0]])
+        broken_mlp.linear_fc2 = _ReadOnlyLinear([flat_a[0]])
+        with self.assertRaisesRegex(RuntimeError, "read-only linear_fc2.forward"):
+            install_deepgemm_experts(
+                _Model([broken_mlp]),
+                grouped_linear_module=gl_mod,
+                gemm_fn=_fake_dg,
+                te_grouped_mlp_cls=_FakeTEGroupedMLP,
+            )
+        # Both linear_fc1 and global gl.general_grouped_gemm MUST be cleanly rolled back.
+        self.assertNotIn("forward", broken_mlp.linear_fc1.__dict__)
+        self.assertIs(gl_mod.general_grouped_gemm, _orig_ggg)
+
+
+@unittest.skipUnless(_has_cuda_and_deep_gemm(), "requires CUDA and deep_gemm")
+class TestDeepGemmMoEGPU(unittest.TestCase):
+    def test_expert_id_builder_ring_wrap_and_cross_stream_stress(self):
+        import torch
+
+        from megatron_kl0.kernels.deepgemm_moe import ExpertIdBuilder
+
+        device = torch.device("cuda:0")
+        builder = ExpertIdBuilder(ring_size=4, max_streams=8, min_blocks=16)
+        streams = [torch.cuda.Stream(device=device) for _ in range(4)]
+
+        # Create a GPU workload delay tensor on stream 0 so async H2D & repeat_interleave queue behind it.
+        a = torch.randn(1024, 1024, dtype=torch.bfloat16, device=device)
+        b = torch.randn(1024, 1024, dtype=torch.bfloat16, device=device)
+
+        produced: list[tuple[torch.Tensor, list[int]]] = []
+        try:
+            for step in range(40):
+                s = streams[step % len(streams)]
+                rev = bool(step % 2)
+                g = 36
+                # Distinct pattern every step to catch ANY premature H2D overwrite!
+                sizes = [0] * g
+                e0 = step % g
+                e1 = (step * 7 + 3) % g
+                if e1 == e0:
+                    e1 = (e0 + 1) % g
+                sizes[e0] = 128 * (1 + (step % 3))
+                sizes[e1] = 128 * (1 + ((step // 3) % 2))
+                total = sum(sizes)
+                expected = [
+                    ((g - 1 - i) if rev else i)
+                    for i, n in enumerate(sizes)
+                    for _ in range(n)
+                ]
+                with torch.cuda.stream(s):
+                    if step % 4 == 0:
+                        _ = a @ b
+                    ids = builder.build(sizes, total, g, rev, device)
+                produced.append((ids, expected))
+
+            torch.cuda.synchronize(device)
+            for idx, (ids, expected) in enumerate(produced):
+                self.assertEqual(
+                    ids.cpu().tolist(),
+                    expected,
+                    f"ExpertIdBuilder corruption detected at launch {idx}",
+                )
+
+            # Graph capture guard must fail closed.
+            cap_stream = torch.cuda.Stream(device=device)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.stream(cap_stream):
+                with torch.cuda.graph(graph, stream=cap_stream):
+                    with self.assertRaisesRegex(RuntimeError, "CUDA graph capture"):
+                        builder.build([128, 0], 128, 2, False, device)
+        finally:
+            builder.clear()
+            torch.cuda.synchronize(device)
+
+    def test_real_deepgemm_grouped_forward_layouts_and_live_updates(self):
+        import deep_gemm
+        import torch
+
+        from megatron_kl0.kernels.deepgemm_moe import install_deepgemm_experts
+
+        device = torch.device("cuda:0")
+        g, n, k = 4, 256, 256
+        sizes = [128, 0, 256, 128]
+        total = sum(sizes)
+
+        te_calls = []
+
+        def _orig_ggg(*a, **kw):
+            te_calls.append(kw.get("grad", False))
+            return None
+
+        gl_mod = types.SimpleNamespace(general_grouped_gemm=_orig_ggg)
+
+        class _MockLinear:
+            def __init__(self, weights):
+                self.weights = weights
+
+            def forward(self, xs, m_splits):
+                out = torch.empty((sum(m_splits), self.weights[0].shape[0]), dtype=torch.bfloat16, device=device)
+                gl_mod.general_grouped_gemm(
+                    self.weights,
+                    xs,
+                    [out],
+                    single_output=True,
+                    use_bias=False,
+                    grad=False,
+                    layout="TN",
+                    m_splits=m_splits,
+                )
+                return out
+
+        class _MockMLP:
+            def __init__(self, ws1, ws2):
+                self.training = False
+                self.linear_fc1 = _MockLinear(ws1)
+                self.linear_fc2 = _MockLinear(ws2)
+
+        class _MockModel:
+            def __init__(self, mlp):
+                self.mlp = mlp
+
+            def modules(self):
+                return [self, self.mlp]
+
+        gen = torch.Generator(device=device).manual_seed(1234)
+        base_w = torch.randn(g, n, k, dtype=torch.bfloat16, device=device, generator=gen) * 0.05
+        xs_flat = torch.randn(total, k, dtype=torch.bfloat16, device=device, generator=gen)
+        xs = list(xs_flat.split(sizes, dim=0))
+
+        def _ref(ws_list):
+            parts = []
+            for x_i, w_i, m_i in zip(xs, ws_list, sizes, strict=True):
+                if m_i > 0:
+                    parts.append((x_i.float() @ w_i.float().t()).to(torch.bfloat16))
+            return torch.cat(parts, dim=0)
+
+        # Build forward-contiguous, reverse-contiguous, and non-contiguous weight layouts with identical values.
+        buf_fwd = base_w.clone()
+        ws_fwd = [buf_fwd[i] for i in range(g)]
+        buf_rev = torch.stack([base_w[g - 1 - i] for i in range(g)], dim=0).contiguous()
+        ws_rev = [buf_rev[g - 1 - i] for i in range(g)]
+        ws_nc = [base_w[i].clone() for i in range(g)]
+
+        outputs_before = {}
+        for label, ws_list, expected_kind in (
+            ("fwd", ws_fwd, "view_fwd"),
+            ("rev", ws_rev, "view_rev"),
+            ("nc", ws_nc, "copy"),
+        ):
+            mlp = _MockMLP(ws_list, ws_list)
+            model = _MockModel(mlp)
+            ctrl = install_deepgemm_experts(
+                model,
+                grouped_linear_module=gl_mod,
+                gemm_fn=deep_gemm.m_grouped_bf16_gemm_nt_contiguous,
+                te_grouped_mlp_cls=_MockMLP,
+            )
+            try:
+                out1 = mlp.linear_fc1.forward(xs, sizes)
+                torch.cuda.synchronize(device)
+                ref1 = _ref(ws_list)
+                max_diff1 = (out1.float() - ref1.float()).abs().max().item()
+                self.assertLess(max_diff1, 2e-2, f"{label} forward diff too large: {max_diff1}")
+                self.assertEqual(ctrl.snapshot_counts().get(expected_kind), 1)
+                outputs_before[label] = out1.clone()
+
+                # In-place weight update (simulating optimizer.step()) MUST be immediately visible!
+                with torch.no_grad():
+                    ws_list[2].add_(0.25)
+                out2 = mlp.linear_fc1.forward(xs, sizes)
+                torch.cuda.synchronize(device)
+                ref2 = _ref(ws_list)
+                max_diff2 = (out2.float() - ref2.float()).abs().max().item()
+                self.assertLess(max_diff2, 2e-2, f"{label} post-update diff too large: {max_diff2}")
+                self.assertFalse(torch.equal(out1, out2), f"{label} weight update was stale!")
+            finally:
+                ctrl.uninstall()
+
+        # All 3 weight layouts must produce bit-identical DeepGEMM outputs before update!
+        self.assertTrue(torch.equal(outputs_before["fwd"], outputs_before["rev"]))
+        self.assertTrue(torch.equal(outputs_before["fwd"], outputs_before["nc"]))
+        self.assertEqual(te_calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

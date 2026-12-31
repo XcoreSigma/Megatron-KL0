@@ -1,7 +1,13 @@
 """Unified Megatron training and inference for bit-exact on-policy RL."""
 from __future__ import annotations
 
-from megatron_kl0.config import KL0Config, parse_bool_env
+from megatron_kl0.config import (
+    KL0Config,
+    VALID_MOE_DISPATCHERS,
+    VALID_MOE_EXPERT_GEMMS,
+    megatron_dispatcher_args,
+    parse_bool_env,
+)
 from megatron_kl0.engine import KL0Engine
 from megatron_kl0.installer import install_kl0
 from megatron_kl0.integrations.megatron import RuntimeContext
@@ -21,9 +27,12 @@ __all__ = [
     "PatchRegistry",
     "RolloutRequest",
     "RuntimeContext",
+    "VALID_MOE_DISPATCHERS",
+    "VALID_MOE_EXPERT_GEMMS",
     "__version__",
     "install_kl0",
     "make_request_seed",
+    "megatron_dispatcher_args",
     "parse_bool_env",
     "reset_cpu_sync_group",
 ]

@@ -154,6 +154,24 @@ ROLLOUT_BACKEND=native_train CASES=16:4,512:4,512:64 REPEATS=1 \
 bash scripts/run_e2e.sh
 ```
 
+### Optional MoE Dispatcher and Expert Forward Backends
+
+By default, Megatron-KL0 keeps Megatron's native All-to-All token dispatcher (`MOE_DISPATCHER=alltoall`) and Transformer Engine grouped GEMM (`MOE_EXPERT_GEMM=te`). Both switches are independently toggleable via environment variables or `KL0Config(moe_dispatcher=..., moe_expert_gemm=...)`:
+
+- `MOE_DISPATCHER=alltoall | deepep`: Selects Megatron's pre-construction dispatcher flags (`alltoall` vs. MCore flex regular DeepEP `--moe-token-dispatcher-type flex --moe-enable-deepep --moe-flex-dispatcher-backend deepep`; helper `megatron_dispatcher_args(...)`). Because Megatron creates the token dispatcher at model build time, `install_kl0` / `KL0Engine.open()` strictly verifies the live `token_dispatcher` and `_comm_manager` (`_DeepepManager` for `deepep`) on already-built models and fails closed on mismatch or fake activation.
+- `MOE_EXPERT_GEMM=te | deepgemm`: When set to `deepgemm`, routes only the installed model's `TEGroupedMLP` BF16 forward grouped GEMM (`linear_fc1` / `linear_fc2`) through `deep_gemm.m_grouped_bf16_gemm_nt_contiguous` using zero-copy forward/reverse-contiguous weight views (fresh uncached copies if non-contiguous) and event-guarded per-stream ID staging rings; backward passes remain on native TE. Requires 128-row-aligned MoE padding (non-`native` `TRAIN_PAD`/`MOE_PAD`) and never silently falls back to TE on precondition violation.
+
+```bash
+# Example: 8-layer EP8 with DeepEP flex regular dispatch/combine + DeepGEMM BF16 contiguous forward
+NUM_LAYERS=8 NPROC=8 EP_SIZE=8 GPUS=0,1,2,3,4,5,6,7 PORT=39741 \
+MOE_DISPATCHER=deepep MOE_EXPERT_GEMM=deepgemm \
+HF_CHECKPOINT=/path/to/GLM-5.3-Flash-8layers-bf16 \
+PROMPT_DATA=/path/to/prompts.jsonl \
+RUN_DIR=/local/e2e-deepep-deepgemm \
+CASES=512:64 REPEATS=3 CHECK_KL0=1 STRICT_KL0=1 \
+bash scripts/run_e2e.sh
+```
+
 ### Train and profile
 
 `STEPS` sets the number of training steps and `N` sets the number of tokens to generate per response. The trainer can also run online GRPO (`ONLINE_GRPO=1`), handle variable response lengths (`FLEX=1`), save checkpoints (`CHECKPOINT=1`), or resume from a checkpoint (`RESUME=<dir>`).

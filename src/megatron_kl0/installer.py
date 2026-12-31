@@ -1,9 +1,10 @@
 """Transactional KL0 patch installer and deterministic DSA backward installer."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from megatron_kl0.config import KL0Config
 from megatron_kl0.integrations import glm5
@@ -61,6 +62,7 @@ def install_kl0(
     model,
     config: Optional[KL0Config] = None,
     *,
+    args: Any = None,
     kda_cache_dir: Optional[Path] = None,
     pin_config_dir: Optional[Path] = None,
 ) -> InstallReport:
@@ -77,6 +79,12 @@ def install_kl0(
     registry = PatchRegistry()
 
     try:
+        from megatron_kl0.determinism.moe_backends import MoEBackendObserver, verify_moe_dispatcher
+
+        dispatcher_info = verify_moe_dispatcher(model, cfg.moe_dispatcher, args=args)
+        installed["moe_dispatcher"] = cfg.moe_dispatcher
+        installed["moe_dispatcher_verified"] = dispatcher_info
+
         if cfg.disable_bf16_reduced_precision:
             prev_bf16_red = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
             torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
@@ -215,6 +223,30 @@ def install_kl0(
                 capacity=cfg.moe_capacity_rows,
                 fast_eval=cfg.fast_moe_pad,
             )
+
+        deepgemm_controller = None
+        if cfg.moe_expert_gemm == "deepgemm":
+            from megatron_kl0.kernels.deepgemm_moe import install_deepgemm_experts
+
+            deepgemm_controller = install_deepgemm_experts(model)
+            registry.record_callback("deepgemm_moe", deepgemm_controller.uninstall)
+            installed["moe_expert_gemm"] = "deepgemm"
+            installed["moe_expert_gemm_backward"] = "te"
+            installed["moe_expert_gemm_layers"] = deepgemm_controller.num_layers
+        else:
+            installed["moe_expert_gemm"] = "te"
+            installed["moe_expert_gemm_backward"] = "te"
+
+        evidence_dir = os.getenv("MEGATRON_KL0_MOE_EVIDENCE_DIR", "").strip()
+        if evidence_dir and model is not None:
+            moe_obs = MoEBackendObserver(
+                model,
+                cfg,
+                deepgemm_controller=deepgemm_controller,
+                evidence_dir=Path(evidence_dir),
+            ).install()
+            registry.record_callback("moe_backend_observer", moe_obs.uninstall)
+            installed["moe_backend_evidence_dir"] = evidence_dir
 
         # 3. Training-side KL0 optimizations
         if cfg.response_only_logprob:

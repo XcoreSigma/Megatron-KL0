@@ -34,6 +34,7 @@ from megatron_kl0.config import (
     normalize_rollout_backend,
     parse_bool_env,
 )
+from megatron_kl0.determinism.moe_backends import MoEBackendObserver, verify_moe_dispatcher
 from megatron_kl0.installer import install_dsa_backward, install_kl0
 from megatron_kl0.integrations.slime import get_slime_loss_module
 from megatron_kl0.rollout.backends import (
@@ -139,6 +140,7 @@ def main():
     prompt_len = int(os.getenv("PROMPT_LEN", "2048"))
     if prompt_len <= 0:
         raise ValueError(f"PROMPT_LEN must be positive, got {prompt_len}")
+    raw_prompts = parse_bool_env("RAW_PROMPTS", False)
     continuous_batch = parse_bool_env("CONTINUOUS_BATCH", False)
     prompt_lens_cycle = parse_int_list(os.getenv("PROMPT_LENS"), name="PROMPT_LENS")
     resp_budgets_cycle = parse_int_list(os.getenv("RESP_BUDGETS"), name="RESP_BUDGETS")
@@ -166,12 +168,20 @@ def main():
     assert a.tensor_model_parallel_size == 1 and a.rollout_temperature == 1
 
     if backend != "native_train":
-        report = install_kl0(m, cfg, kda_cache_dir=ctx.run_dir / f"kda{rank}")
+        report = install_kl0(m, cfg, args=a, kda_cache_dir=ctx.run_dir / f"kda{rank}")
         installed_info = dict(report)
         sample_calc_lp = get_sample_logprob_fn(cfg, native=False)
     else:
+        dispatcher_info = verify_moe_dispatcher(m, cfg.moe_dispatcher, args=a)
         install_dsa_backward(cfg)
-        installed_info = {"mode": "native_train", "dsa_backward": cfg.dsa_backward}
+        installed_info = {
+            "mode": "native_train",
+            "dsa_backward": cfg.dsa_backward,
+            "moe_dispatcher": cfg.moe_dispatcher,
+            "moe_dispatcher_verified": dispatcher_info,
+            "moe_expert_gemm": "te",
+            "moe_expert_gemm_backward": "te",
+        }
         sample_calc_lp = get_sample_logprob_fn(cfg, native=True)
 
     attach_dsa_bwd_observer(ctx)
@@ -181,24 +191,53 @@ def main():
     raw_lines = Path(a.prompt_data).read_text().splitlines()
     min_prompts = max(512, max(b for _, b in cases))
     max_prompt_len = max(prompt_lens_cycle) if prompt_lens_cycle else prompt_len
-    all_prompts = build_prompt_pool(
-        raw_lines,
-        lambda text: tok.encode(text, add_special_tokens=False),
-        max_prompt_len,
-        min_prompts=min_prompts,
-    )
+    if raw_prompts:
+        all_prompts = []
+        for line in raw_lines:
+            if not line.strip():
+                continue
+            enc = tok.encode(json.loads(line)["prompt"][0]["content"], add_special_tokens=False)
+            if enc:
+                all_prompts.append(enc)
+            if len(all_prompts) >= min_prompts:
+                break
+        if not all_prompts:
+            raise ValueError("RAW_PROMPTS=1 yielded zero non-empty prompts")
+        seed_count = len(all_prompts)
+        while len(all_prompts) < min_prompts:
+            all_prompts.append(all_prompts[len(all_prompts) % seed_count])
+    else:
+        all_prompts = build_prompt_pool(
+            raw_lines,
+            lambda text: tok.encode(text, add_special_tokens=False),
+            max_prompt_len,
+            min_prompts=min_prompts,
+        )
 
     def make_batch(tokens, count):
         return make_single_batch(tokens, count, rank=rank)
 
     check_kl0 = parse_bool_env("CHECK_KL0", True)
+    check_kl0_all_reps = parse_bool_env("CHECK_KL0_ALL_REPS", False)
     strict_kl0 = parse_bool_env("STRICT_KL0", True)
+    save_kl0_tensors = parse_bool_env("SAVE_KL0_TENSORS", False)
+
+    def _first_trainable_param():
+        for name, param in m.named_parameters():
+            if param.requires_grad and param.numel() > 0:
+                return name, param
+        return None, None
+
+    probe_param_name, probe_param = _first_trainable_param()
 
     results = []
     step_counter = 0
 
-    with TrainingAuditObserver(get_slime_loss_module(), capturing=False) as observer:
-        for resp_len, b_global in cases:
+    with (
+        MoEBackendObserver(m, cfg, rank=rank) as moe_observer,
+        TrainingAuditObserver(get_slime_loss_module(), capturing=False) as observer,
+    ):
+        for case_idx, (resp_len, b_global) in enumerate(cases):
             assert b_global % world_size == 0, f"b_global={b_global} must be divisible by world_size={world_size}"
             b_local = b_global // world_size
             prompts_local = []
@@ -206,10 +245,23 @@ def main():
             for j in range(b_local):
                 g_idx = rank + world_size * j
                 cycle_idx = j + rank
-                plen = prompt_lens_cycle[cycle_idx % len(prompt_lens_cycle)] if prompt_lens_cycle else prompt_len
-                prompts_local.append(all_prompts[g_idx][:plen])
+                if raw_prompts and not prompt_lens_cycle:
+                    prompts_local.append(list(all_prompts[g_idx]))
+                else:
+                    plen = prompt_lens_cycle[cycle_idx % len(prompt_lens_cycle)] if prompt_lens_cycle else prompt_len
+                    prompts_local.append(all_prompts[g_idx][:plen])
                 rbudget = resp_budgets_cycle[cycle_idx % len(resp_budgets_cycle)] if resp_budgets_cycle else resp_len
                 budgets_local.append(rbudget)
+            local_prompt_lens = [len(p) for p in prompts_local]
+            pl_min_t = torch.tensor([min(local_prompt_lens)], dtype=torch.int64, device="cuda")
+            pl_max_t = torch.tensor([max(local_prompt_lens)], dtype=torch.int64, device="cuda")
+            pl_sum_t = torch.tensor([sum(local_prompt_lens)], dtype=torch.int64, device="cuda")
+            dist.all_reduce(pl_min_t, op=dist.ReduceOp.MIN)
+            dist.all_reduce(pl_max_t, op=dist.ReduceOp.MAX)
+            dist.all_reduce(pl_sum_t, op=dist.ReduceOp.SUM)
+            prompt_len_min = int(pl_min_t.item())
+            prompt_len_max = int(pl_max_t.item())
+            prompt_len_mean = float(pl_sum_t.item()) / float(b_global)
 
             if continuous_batch:
                 if slot_capacity_local_env > 0:
@@ -296,8 +348,17 @@ def main():
                 dist.barrier()
                 torch.cuda.synchronize()
                 observer.reset()
-                do_check = check_kl0 and (backend != "native_train") and (rep in (0, 1))
+                do_check = (
+                    check_kl0
+                    and (backend != "native_train")
+                    and (check_kl0_all_reps or rep in (0, 1))
+                )
                 observer.set_capturing(do_check)
+                param_before = (
+                    probe_param.detach().flatten()[:64].float().cpu().clone()
+                    if (save_kl0_tensors and probe_param is not None)
+                    else None
+                )
                 try:
                     train_res = run_train_step(
                         ctx,
@@ -308,6 +369,11 @@ def main():
                     )
                 finally:
                     observer.set_capturing(False)
+                param_after = (
+                    probe_param.detach().flatten()[:64].float().cpu().clone()
+                    if (save_kl0_tensors and probe_param is not None)
+                    else None
+                )
 
                 vec = torch.tensor(
                     [
@@ -367,6 +433,29 @@ def main():
                         f"Logprob shape mismatch: sampler={s_cat.shape}, trainer={t_cat.shape}, "
                         f"expected=({expected_local_toks},)"
                     )
+                    if save_kl0_tensors:
+                        tensor_path = ctx.run_dir / f"kl0_tensors_case{case_idx}_rep{rep}_rank{rank}.pt"
+                        torch.save(
+                            {
+                                "rank": rank,
+                                "case_idx": case_idx,
+                                "rep": rep,
+                                "step": step_counter,
+                                "resp_len": resp_len,
+                                "b_global": b_global,
+                                "b_local": b_local,
+                                "moe_dispatcher": cfg.moe_dispatcher,
+                                "moe_expert_gemm": cfg.moe_expert_gemm,
+                                "prompts": prompts_local,
+                                "seqs": [s.detach().cpu() for s in rollout_seqs],
+                                "sampler_logprobs": s_cat.detach().cpu(),
+                                "trainer_logprobs": t_cat.detach().cpu(),
+                                "probe_param_name": probe_param_name,
+                                "param_before": param_before,
+                                "param_after": param_after,
+                            },
+                            tensor_path,
+                        )
                     local_stats = compare_logprobs(s_cat, t_cat)
                     kl0_rep = reduce_kl0_stats(local_stats)
                     kl0_stats = merge_kl0_rep_stats(kl0_stats, kl0_rep, rep)
@@ -409,9 +498,16 @@ def main():
             gen_toks = int(statistics.median(cb_gen_tokens_trials)) if cb_gen_tokens_trials else (b_global * resp_len)
             rec = dict(
                 backend=backend,
+                moe_dispatcher=cfg.moe_dispatcher,
+                moe_expert_gemm=cfg.moe_expert_gemm,
+                moe_expert_gemm_backward="te",
                 continuous_batch=continuous_batch,
                 per_request_rng=per_request_rng,
-                prompt_len=prompt_len,
+                raw_prompts=raw_prompts,
+                prompt_len=prompt_len_max if raw_prompts else prompt_len,
+                prompt_len_min=prompt_len_min,
+                prompt_len_max=prompt_len_max,
+                prompt_len_mean=prompt_len_mean,
                 prompt_lens=prompt_lens_cycle,
                 response_len=resp_len,
                 resp_budgets=resp_budgets_cycle,
@@ -455,15 +551,29 @@ def main():
                     flush=True,
                 )
 
+        moe_snap = moe_observer.snapshot()
+        ctx.save("moe_backend", moe_snap)
+
+    dist.barrier()
     if rank == 0:
+        all_rank_moe_counts = {}
+        for r in range(world_size):
+            p = ctx.run_dir / f"{r}-moe_backend.json"
+            if p.exists():
+                all_rank_moe_counts[f"rank{r}"] = json.loads(p.read_text())
         summary = dict(
             **execution_metadata(backend),
             backend=backend,
+            moe_dispatcher=cfg.moe_dispatcher,
+            moe_expert_gemm=cfg.moe_expert_gemm,
+            moe_expert_gemm_backward="te",
             continuous_batch=continuous_batch,
             per_request_rng=per_request_rng,
+            raw_prompts=raw_prompts,
             preset=os.getenv("KL0_PRESET", "default"),
             config=asdict(cfg),
             installed_patches=installed_info,
+            moe_backend_counts=all_rank_moe_counts,
             cases=cases,
             repeats=repeats,
             results=results,

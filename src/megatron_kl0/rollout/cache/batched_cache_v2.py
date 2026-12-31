@@ -592,6 +592,32 @@ class BatchedDsaLayerV2:
         return self.original(hidden_states, packed_seq_params=packed_seq_params, **kw)
 
 
+_PADDING_MASK_MISSING = object()
+
+
+def _slice_padding_mask(
+    padding_mask: torch.Tensor | None,
+    orig_rows: int,
+    active_count: int | None,
+    idx: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """Slice or index-select ``padding_mask`` along its sequence axis matching ``orig_rows``.
+
+    Supports both ``[S]`` / ``[S, B, ...]`` (sequence-first) and ``[B, S, ...]``
+    (batch-first, as passed by MCore ``MoELayer.preprocess`` to ``MoEFlexTokenDispatcher``).
+    Fails closed on incompatible shapes rather than silently slicing the wrong axis.
+    """
+    if padding_mask is None:
+        return None
+    if padding_mask.ndim >= 1 and padding_mask.shape[0] == orig_rows:
+        return padding_mask.index_select(0, idx) if idx is not None else padding_mask[:active_count]
+    if padding_mask.ndim >= 2 and padding_mask.shape[1] == orig_rows:
+        return padding_mask.index_select(1, idx) if idx is not None else padding_mask[:, :active_count]
+    raise ValueError(
+        f"Incompatible padding_mask shape {tuple(padding_mask.shape)} for routing rows={orig_rows}"
+    )
+
+
 class BatchedDualRolloutV2:
     """Context manager coordinating zero-alloc KDA + batched DSA + optional MoE dummy masking."""
 
@@ -672,21 +698,57 @@ class BatchedDualRolloutV2:
             orig_cp = td.combine_postprocess
             self._orig_routes.append((td, orig_dp, orig_cp))
 
-            def _sliced_dp(hidden_states, routing_map, probs, _orig=orig_dp, _self=self, _B=B):
+            def _sliced_dp(
+                hidden_states,
+                routing_map,
+                probs,
+                padding_mask=_PADDING_MASK_MISSING,
+                _orig=orig_dp,
+                _self=self,
+                _B=B,
+                **kwargs,
+            ):
+                has_pm_pos = padding_mask is not _PADDING_MASK_MISSING
+                has_pm_kw = "padding_mask" in kwargs
+                if has_pm_pos and has_pm_kw:
+                    raise TypeError("dispatch_preprocess() got multiple values for argument 'padding_mask'")
+                pm = padding_mask if has_pm_pos else kwargs.get("padding_mask", _PADDING_MASK_MISSING)
+
+                def _forward(hs, rm, pr, pm_val):
+                    if has_pm_pos:
+                        return _orig(hs, rm, pr, pm_val, **kwargs)
+                    if has_pm_kw:
+                        call_kw = dict(kwargs)
+                        call_kw["padding_mask"] = pm_val
+                        return _orig(hs, rm, pr, **call_kw)
+                    return _orig(hs, rm, pr, **kwargs)
+
                 if not _self._in_decode:
-                    return _orig(hidden_states, routing_map, probs)
+                    return _forward(hidden_states, routing_map, probs, pm)
+                orig_rows = routing_map.shape[0]
                 slots = _self._active_slots
                 if slots is None:
-                    if routing_map.shape[0] > _B:
-                        return _orig(hidden_states[:_B], routing_map[:_B], probs[:_B])
-                    return _orig(hidden_states, routing_map, probs)
-                if len(slots) == routing_map.shape[0]:
-                    return _orig(hidden_states, routing_map, probs)
+                    if orig_rows > _B:
+                        pm_sliced = (
+                            _slice_padding_mask(pm, orig_rows, _B, None)
+                            if pm is not _PADDING_MASK_MISSING
+                            else _PADDING_MASK_MISSING
+                        )
+                        return _forward(hidden_states[:_B], routing_map[:_B], probs[:_B], pm_sliced)
+                    return _forward(hidden_states, routing_map, probs, pm)
+                if len(slots) == orig_rows:
+                    return _forward(hidden_states, routing_map, probs, pm)
                 idx = _self._get_active_idx_gpu(hidden_states.device)
-                return _orig(
+                pm_sliced = (
+                    _slice_padding_mask(pm, orig_rows, None, idx)
+                    if pm is not _PADDING_MASK_MISSING
+                    else _PADDING_MASK_MISSING
+                )
+                return _forward(
                     hidden_states.index_select(0, idx),
                     routing_map.index_select(0, idx),
                     probs.index_select(0, idx),
+                    pm_sliced,
                 )
 
             def _padded_cp(hidden_states, _orig=orig_cp, _self=self, _B=B, _tile=tile):

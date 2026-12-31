@@ -10,6 +10,7 @@ import torch.distributed as dist
 from megatron_kl0.audit.kl0 import TrainingAuditObserver, compare_logits, compare_logprobs
 from megatron_kl0.config import ARCHITECTURE, ENGINE_MODE, KL0Config, parse_bool_env
 from megatron_kl0.determinism import dynamic_rows, fixed_moe
+from megatron_kl0.determinism.moe_backends import MoEBackendObserver
 from megatron_kl0.installer import install_kl0
 from megatron_kl0.integrations.slime import get_slime_loss_module
 from megatron_kl0.rollout.backends import get_sample_logprob_fn, sample_single_sequence
@@ -27,8 +28,10 @@ def main():
     a, m, opt, sm = ctx.args, ctx.model, ctx.optimizer, ctx.sm
     assert a.rollout_temperature == 1 and a.tensor_model_parallel_size == 1
 
-    install_kl0(m, cfg, kda_cache_dir=ctx.run_dir / f"kda{ctx.rank}")
+    install_report = install_kl0(m, cfg, args=a, kda_cache_dir=ctx.run_dir / f"kda{ctx.rank}")
+    ctx.save("install_report", dict(install_report))
     attach_dsa_bwd_observer(ctx)
+    moe_observer = MoEBackendObserver(m, cfg, rank=ctx.rank).install()
 
     n = int(os.getenv("N", "16"))
     steps = int(os.getenv("STEPS", "4"))
@@ -132,6 +135,9 @@ def main():
         result = dict(
             architecture=ARCHITECTURE,
             mode=ENGINE_MODE,
+            moe_dispatcher=cfg.moe_dispatcher,
+            moe_expert_gemm=cfg.moe_expert_gemm,
+            moe_expert_gemm_backward="te",
             tokens=tokens.tolist(),
             sampler=sampled.tolist(),
             grad_norm=step_res.grad_norm,
@@ -216,6 +222,8 @@ def main():
     finally:
         if observer is not None:
             observer.uninstall()
+        ctx.save("moe_backend", moe_observer.snapshot())
+        moe_observer.uninstall()
 
     dist.barrier()
     dist.destroy_process_group()

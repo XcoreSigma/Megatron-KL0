@@ -60,11 +60,16 @@ class KL0Engine:
         target_kda_dir = kda_cache_dir
         if target_kda_dir is None and self.ctx.run_dir is not None:
             target_kda_dir = Path(self.ctx.run_dir) / f"kda{self.ctx.rank}"
+        install_kwargs: dict[str, Any] = {
+            "kda_cache_dir": target_kda_dir,
+            "pin_config_dir": pin_config_dir,
+        }
+        if self.ctx.args is not None:
+            install_kwargs["args"] = self.ctx.args
         report = install_kl0(
             self.ctx.model,
             self.config,
-            kda_cache_dir=target_kda_dir,
-            pin_config_dir=pin_config_dir,
+            **install_kwargs,
         )
         self._report = report
         self._opened_model = self.ctx.model
