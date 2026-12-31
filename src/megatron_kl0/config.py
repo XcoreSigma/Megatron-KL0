@@ -231,8 +231,16 @@ class KL0Config:
     # Independently toggleable MoE token dispatcher ("deepep" default, or "alltoall") and
     # expert forward GEMM backend ("deepgemm" default, or "te"; backward always stays on TE).
     # Appended after pin_fla_autotune to preserve positional-argument compatibility.
-    moe_dispatcher: str = DEFAULT_MOE_DISPATCHER
-    moe_expert_gemm: str = DEFAULT_MOE_EXPERT_GEMM
+    moe_dispatcher: str | None = None
+    moe_expert_gemm: str | None = None
+
+    def __post_init__(self) -> None:
+        # Resolve omitted fields independently. Explicit choices still pass through validate().
+        native = self.rollout_backend == "native_train"
+        if self.moe_dispatcher is None:
+            object.__setattr__(self, "moe_dispatcher", COMPAT_MOE_DISPATCHER if native else DEFAULT_MOE_DISPATCHER)
+        if self.moe_expert_gemm is None:
+            object.__setattr__(self, "moe_expert_gemm", COMPAT_MOE_EXPERT_GEMM if native else DEFAULT_MOE_EXPERT_GEMM)
 
     def validate(self) -> "KL0Config":
         if self.dsa_backward not in ("persistent", "blocked", "atomic"):
@@ -321,8 +329,8 @@ class KL0Config:
         raw_mem = os.getenv("MEM_FRACTION", "").strip()
         mem_fraction = float(raw_mem) if raw_mem else base.mem_fraction
 
-        default_dispatcher = COMPAT_MOE_DISPATCHER if rollout_backend == "native_train" else base.moe_dispatcher
-        default_expert_gemm = COMPAT_MOE_EXPERT_GEMM if rollout_backend == "native_train" else base.moe_expert_gemm
+        default_dispatcher = None if rollout_backend == "native_train" else base.moe_dispatcher
+        default_expert_gemm = None if rollout_backend == "native_train" else base.moe_expert_gemm
         raw_dispatcher = os.getenv("MOE_DISPATCHER", "").strip()
         moe_dispatcher = normalize_moe_dispatcher(raw_dispatcher) if raw_dispatcher else default_dispatcher
         raw_expert_gemm = os.getenv("MOE_EXPERT_GEMM", "").strip()

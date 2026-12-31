@@ -214,6 +214,20 @@ class TestConfigAndIntegrity(unittest.TestCase):
         with self.assertRaises(ValueError):
             KL0Config.preset("p2")
 
+    def test_native_constructor_matches_env_and_preserves_explicit_overrides(self):
+        for kwargs, env in [
+            ({}, {}),
+            ({"moe_dispatcher": "deepep"}, {"MOE_DISPATCHER": "deepep"}),
+            ({"moe_expert_gemm": "te"}, {"MOE_EXPERT_GEMM": "te"}),
+        ]:
+            with self.subTest(kwargs=kwargs), patch.dict(
+                os.environ, {"ROLLOUT_BACKEND": "native_train", **env}, clear=True
+            ):
+                cfg = KL0Config(rollout_backend="native_train", **kwargs).validate()
+                self.assertEqual(cfg, KL0Config.from_env())
+                self.assertEqual(cfg.moe_dispatcher, kwargs.get("moe_dispatcher", "alltoall"))
+                self.assertEqual(cfg.moe_expert_gemm, "te")
+
     def test_invalid_config_rejected(self):
         with self.assertRaises(ValueError):
             KL0Config(dsa_backward="unknown").validate()
@@ -230,7 +244,7 @@ class TestConfigAndIntegrity(unittest.TestCase):
         with self.assertRaises(ValueError):
             KL0Config(moe_expert_gemm="cutlass").validate()
         with self.assertRaisesRegex(ValueError, "MOE_EXPERT_GEMM=te"):
-            KL0Config(rollout_backend="native_train").validate()
+            KL0Config(rollout_backend="native_train", moe_expert_gemm="deepgemm").validate()
         with self.assertRaises(ValueError):
             KL0Config(moe_expert_gemm="deepgemm", train_moe_pad="native").validate()
         with self.assertRaises(ValueError):
