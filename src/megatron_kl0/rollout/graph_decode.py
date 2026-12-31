@@ -20,6 +20,7 @@ from functools import lru_cache
 import torch
 from torch.nn import functional as F
 
+from megatron_kl0.config import parse_bool_env
 from megatron_kl0.determinism.tiled import get_raw_forward
 from megatron_kl0.integrations import glm5
 from megatron_kl0.kernels.fast_dsa import select_indices_from_scores, triton_indexer_scores
@@ -64,6 +65,36 @@ def _capture_graph(fn, pool, stream):
         fla_utils.FLA_DISABLE_TENSOR_CACHE = prev_disable
 
 
+def _can_split_moe_graph(mlp) -> bool:
+    """Return True when ``mlp`` exposes static pre/post MoE sub-steps safe for body-graph capture."""
+    required = (
+        "select_token_dispatcher",
+        "shared_experts_compute",
+        "route",
+        "preprocess",
+        "dispatch",
+        "routed_experts_compute",
+        "combine",
+    )
+    if not all(callable(getattr(mlp, name, None)) for name in required):
+        return False
+    td = getattr(mlp, "token_dispatcher", None)
+    if td is None or not callable(getattr(td, "combine_postprocess", None)):
+        return False
+    if getattr(mlp, "shared_expert_overlap", False):
+        return False
+    cfg = getattr(mlp, "config", None)
+    if cfg is not None:
+        if getattr(cfg, "moe_latent_size", None):
+            return False
+        if getattr(cfg, "moe_megakernel_backend", None) is not None:
+            return False
+    fwd_map = getattr(mlp, "fwd_execution_map", None)
+    if fwd_map is not None and not all(k in fwd_map for k in ("route", "expert_compute", "postprocess")):
+        return False
+    return True
+
+
 class _PinnedRing:
     """Bounded pinned-CPU staging ring with per-slot CUDA events for race-free async H2D copies."""
 
@@ -96,6 +127,7 @@ class PiecewiseGraphDecoder:
         max_seq_len: int = 4096,
         *,
         mask_dummy: bool | None = None,
+        graph_moe_static: bool | None = None,
     ):
         g5n_attn = glm5.get_glm5_attention_module()
 
@@ -109,6 +141,15 @@ class PiecewiseGraphDecoder:
         self.batch_size = batch_size
         self.tile = tile
         self.max_seq_len = max_seq_len
+        self._graph_moe_static = (
+            parse_bool_env("MEGATRON_KL0_GRAPH_MOE_STATIC", True)
+            if graph_moe_static is None
+            else bool(graph_moe_static)
+        )
+        self._moe_split_graph = tuple(
+            bool(self._graph_moe_static and self.has_router[i] and _can_split_moe_graph(self.layers[i].mlp))
+            for i in range(len(self.layers))
+        )
         self.dev = next(self.gpt.parameters()).device
         self.dtype = next(self.gpt.parameters()).dtype
         self.body_pool = torch.cuda.graph_pool_handle()
@@ -137,6 +178,9 @@ class PiecewiseGraphDecoder:
         self.res_f = [torch.zeros((tile, 1, hc_mult, hc_mult), dtype=torch.float32, device=self.dev) for _ in self.layers]
         self.moe_in = torch.zeros((tile, 1, H_model), dtype=self.dtype, device=self.dev)
         self.moe_out = torch.zeros((tile, 1, H_model), dtype=self.dtype, device=self.dev)
+        self.moe_shared_out: dict[int, torch.Tensor | None] = {}
+        self.moe_probs: dict[int, torch.Tensor] = {}
+        self.moe_routing_map: dict[int, torch.Tensor] = {}
 
         self.kda_x = {}
         self.kda_new = {}
@@ -309,14 +353,31 @@ class PiecewiseGraphDecoder:
             out_f = out_f + bias_f
         return g5n.mhc_post(out_f, h, self.post_f[i], self.res_f[i])
 
+    def _is_moe_split(self, i: int) -> bool:
+        flags = getattr(self, "_moe_split_graph", None)
+        return bool(flags and i < len(flags) and flags[i])
+
     def _op_moe_pre(self, i: int):
         Li = self.layers[i]
         x_f = self._run_mhc_pre(Li, "ffn", self.h_streams, self.post_f[i], self.res_f[i])
         self.moe_in.copy_(Li.pre_mlp_layernorm(x_f))
+        if self._is_moe_split(i):
+            mlp = Li.mlp
+            shared_out = mlp.shared_experts_compute(self.moe_in)
+            if shared_out is not None:
+                self.moe_shared_out[i].copy_(shared_out)
+            probs, routing_map = mlp.route(self.moe_in)
+            self.moe_probs[i].copy_(probs)
+            self.moe_routing_map[i].copy_(routing_map)
 
     def _op_moe_post(self, i: int) -> torch.Tensor:
         g5n = glm5.get_glm5_layer_module()
-        return g5n.mhc_post(self.moe_out, self.h_streams, self.post_f[i], self.res_f[i])
+        out = self.moe_out
+        if self._is_moe_split(i):
+            shared_buf = self.moe_shared_out.get(i)
+            if shared_buf is not None:
+                out = out + shared_buf
+        return g5n.mhc_post(out, self.h_streams, self.post_f[i], self.res_f[i])
 
     def _op_final_head(self, last_i: int, h: torch.Tensor):
         L_last = self.layers[last_i]
@@ -379,9 +440,25 @@ class PiecewiseGraphDecoder:
         db["g_new"].copy_(p_all["gates"][:B])
         db["wv"].copy_(wv)
 
+    def _ensure_moe_split_buffers(self):
+        flags = getattr(self, "_moe_split_graph", None)
+        if not flags:
+            return
+        for i, split in enumerate(flags):
+            if not split or i in self.moe_probs:
+                continue
+            mlp = self.layers[i].mlp
+            mlp.select_token_dispatcher()
+            shared_out = mlp.shared_experts_compute(self.moe_in)
+            probs, routing_map = mlp.route(self.moe_in)
+            self.moe_shared_out[i] = torch.zeros_like(shared_out) if shared_out is not None else None
+            self.moe_probs[i] = torch.zeros_like(probs)
+            self.moe_routing_map[i] = torch.zeros_like(routing_map)
+
     def _capture_body_graphs(self):
         if self._body_captured:
             return
+        self._ensure_moe_split_buffers()
         hist_bak = {
             i: {n: self.layer_caches[i].hist_prev[n].clone() for n in ("q", "k", "v")}
             for i in range(len(self.layers))
@@ -881,10 +958,25 @@ class PiecewiseGraphDecoder:
                 elif kind == "dsa_attend":
                     self._run_dsa_attend_eager(idx, active_slots)
                 elif kind == "moe_mlp":
-                    out_m, bias_m = self.layers[idx].mlp(self.moe_in)
-                    if bias_m is not None:
-                        out_m = out_m + bias_m
-                    self.moe_out.copy_(out_m)
+                    mlp = self.layers[idx].mlp
+                    if self._is_moe_split(idx):
+                        hs, probs = mlp.preprocess(
+                            self.moe_in, self.moe_probs[idx], self.moe_routing_map[idx]
+                        )
+                        disp_in, probs = mlp.dispatch(hs, probs)
+                        out_m, bias_m = mlp.routed_experts_compute(disp_in, probs)
+                        if bias_m is not None:
+                            raise RuntimeError(
+                                f"Unexpected non-None mlp_bias in split MoE path: {type(bias_m).__name__}"
+                            )
+                        out_m = mlp.combine(out_m)
+                        out_m = mlp.token_dispatcher.combine_postprocess(out_m)
+                        self.moe_out.copy_(out_m)
+                    else:
+                        out_m, bias_m = mlp(self.moe_in)
+                        if bias_m is not None:
+                            out_m = out_m + bias_m
+                        self.moe_out.copy_(out_m)
                 else:
                     raise ValueError(f"Unknown dynamic boundary: {kind!r}")
         return self.logits_buf
@@ -928,7 +1020,7 @@ class _GraphRolloutContext:
         self.cache._orig_routes.clear()
 
 
-_GRAPH_DECODER_CACHE: dict[tuple[int, int, int, int, bool | None], PiecewiseGraphDecoder] = {}
+_GRAPH_DECODER_CACHE: dict[tuple[int, int, int, int, bool | None, bool], PiecewiseGraphDecoder] = {}
 
 
 def clear_graph_decoder_cache(model=None) -> int:
@@ -951,13 +1043,24 @@ def get_graph_decoder(
     max_seq_len: int = 4096,
     *,
     mask_dummy: bool | None = None,
+    graph_moe_static: bool | None = None,
 ) -> PiecewiseGraphDecoder:
     cap = max(4096, (max_seq_len + 1023) // 1024 * 1024)
-    key = (id(model), batch_size, tile, cap, mask_dummy)
+    split_flag = (
+        parse_bool_env("MEGATRON_KL0_GRAPH_MOE_STATIC", True)
+        if graph_moe_static is None
+        else bool(graph_moe_static)
+    )
+    key = (id(model), batch_size, tile, cap, mask_dummy, split_flag)
     dec = _GRAPH_DECODER_CACHE.get(key)
     if dec is None:
         dec = PiecewiseGraphDecoder(
-            model, batch_size=batch_size, tile=tile, max_seq_len=cap, mask_dummy=mask_dummy
+            model,
+            batch_size=batch_size,
+            tile=tile,
+            max_seq_len=cap,
+            mask_dummy=mask_dummy,
+            graph_moe_static=split_flag,
         )
         _GRAPH_DECODER_CACHE[key] = dec
     return dec

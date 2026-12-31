@@ -174,10 +174,20 @@ Both switches work independently and honor single-flag overrides:
   all-to-all without silent fallback, set `MOE_DISPATCHER=alltoall` (or
   `KL0_PRESET=compat`).
 - `MOE_EXPERT_GEMM=deepgemm` runs BF16 expert forward passes with DeepGEMM
-  contiguous grouped GEMM while keeping backward passes on TE. It requires SM90+
+  grouped GEMM while keeping backward passes on TE: contiguous 128-row grouped
+  GEMM for training and large-batch prefill, plus small-batch eval masked
+  grouped GEMM (`MEGATRON_KL0_DEEPGEMM_MASKED_EVAL=1`, static buckets
+  `{64, 128, 256}` up to `MEGATRON_KL0_DEEPGEMM_MASKED_MAX_TOKENS=256`, zero
+  host sync and zero 128-row padding bloat) during decode. It requires SM90+
   (Hopper/H200), `deep_gemm`, and 128-row-aligned training/rollout padding; the
   `native_train` baseline requires `MOE_EXPERT_GEMM=te`. If `deep_gemm` or SM90+
   hardware is unavailable, set `MOE_EXPERT_GEMM=te` (or `KL0_PRESET=compat`).
+- **Piecewise MoE static sub-graph capture (`MEGATRON_KL0_GRAPH_MOE_STATIC=1`)**:
+  In `PiecewiseGraphDecoder`, static-shape MoE sub-steps (`shared_experts_compute`,
+  `route`, and post-combine `shared_expert_output` addition) are captured inside
+  the surrounding body CUDA graphs, leaving only dynamic EP dispatch, routed
+  expert compute, and combine eager. Set `MEGATRON_KL0_GRAPH_MOE_STATIC=0` to
+  revert to unsplit eager `MoELayer.forward`.
 - **DeepGEMM JIT cache management**: DeepGEMM compiles kernels lazily as expert
   load shapes appear. By default (`MEGATRON_KL0_DEEPGEMM_CACHE_MODE=reuse`),
   `configure_deepgemm_jit_cache()` respects a user-provided writable

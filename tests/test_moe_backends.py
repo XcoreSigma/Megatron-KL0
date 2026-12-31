@@ -1087,5 +1087,420 @@ class TestDeepGemmMoEGPU(unittest.TestCase):
             self.assertIn("empty", res_bad.stderr)
 
 
+@unittest.skipUnless(_has_torch(), "torch is required for masked DeepGEMM and split MoE graph tests")
+class TestStage2MaskedAndGraphMoEStaticCPU(unittest.TestCase):
+    def test_select_masked_bucket_pigeonhole_and_alignment(self):
+        from megatron_kl0.kernels.deepgemm_moe import _select_masked_bucket
+
+        self.assertIsNone(_select_masked_bucket(0, 256))
+        self.assertEqual(_select_masked_bucket(1, 256), (64, 4))
+        self.assertEqual(_select_masked_bucket(64, 256), (64, 4))
+        self.assertEqual(_select_masked_bucket(65, 256), (128, 8))
+        self.assertEqual(_select_masked_bucket(128, 256), (128, 8))
+        self.assertEqual(_select_masked_bucket(129, 256), (256, 16))
+        self.assertEqual(_select_masked_bucket(256, 256), (256, 16))
+        self.assertIsNone(_select_masked_bucket(257, 256))
+        self.assertIsNone(_select_masked_bucket(65, 64))
+        # Every selected max_m must be >= 64 and a multiple of 64 (DeepGEMM SM90 invariant).
+        for n in (1, 16, 32, 64, 65, 128, 129, 256):
+            bucket = _select_masked_bucket(n, 256)
+            self.assertIsNotNone(bucket)
+            max_m, expected_m = bucket
+            self.assertGreaterEqual(max_m, 64)
+            self.assertEqual(max_m % 64, 0)
+            self.assertGreaterEqual(max_m, n)
+            self.assertGreaterEqual(expected_m, 1)
+
+    def test_try_run_masked_eval_mlp_cpu_both_activation_paths_and_boundaries(self):
+        import torch
+        import torch.nn.functional as F
+
+        from megatron_kl0.kernels.deepgemm_moe import install_deepgemm_experts
+
+        def _fake_masked_gemm(a3d, b3d, out3d, masked_m, expected_m):
+            for e in range(a3d.shape[0]):
+                cnt = int(masked_m[e].item())
+                if cnt > 0:
+                    out3d[e, :cnt].copy_((a3d[e, :cnt].float() @ b3d[e].float().t()).to(torch.bfloat16))
+
+        def _fake_contig_gemm(*a, **kw):
+            raise AssertionError("contiguous GEMM should not run on masked small-batch path")
+
+        def _fake_swiglu(x, bias, probs, *_a, **_kw):
+            g, u = x.float().chunk(2, dim=-1)
+            return ((F.silu(g) * u) * probs.float()).to(x.dtype)
+
+        def _clamped_act(x):
+            g, u = x.float().chunk(2, dim=-1)
+            return (F.silu(g.clamp(max=7.0)) * u.clamp(-7.0, 7.0)).to(x.dtype)
+
+        gl_mod = types.SimpleNamespace(general_grouped_gemm=lambda *a, **kw: None)
+
+        class _MockLin:
+            def __init__(self, weights):
+                self._weights = weights
+                self.apply_bias = False
+                self.fp8 = False
+                self.sequence_parallel = False
+
+            def _get_weight_tensors(self):
+                return self._weights
+
+            def forward(self, *a, **kw):
+                raise AssertionError("linear.forward should be bypassed by masked eval MLP")
+
+        class _MockMLP:
+            def __init__(self, w1, w2, *, use_te_act: bool):
+                self.training = False
+                self._with_fused_impl = False
+                self._use_grouped_tensor = False
+                self.offload_expert_fc1 = False
+                self.offload_moe_act = False
+                self.config = types.SimpleNamespace(
+                    fp8=None,
+                    fp4=None,
+                    moe_apply_probs_on_input=False,
+                    use_te_activation_func=use_te_act,
+                    bias_activation_fusion=not use_te_act,
+                    gated_linear_unit=True,
+                    moe_mlp_glu_interleave_size=None,
+                    activation_func_fp8_input_store=False,
+                    activation_func_clamp_value=7.0,
+                    activation_func_tanh_clamp_scale=None,
+                    activation_func_tanh_clamp_scale_linear=None,
+                )
+                self.activation_func = _clamped_act if use_te_act else F.silu
+                self.linear_fc1 = _MockLin(w1)
+                self.linear_fc2 = _MockLin(w2)
+
+        class _MockModel:
+            def __init__(self, mlp):
+                self.mlp = mlp
+
+            def modules(self):
+                return [self, self.mlp]
+
+        g, h, ffn = 4, 32, 16
+        gen = torch.Generator().manual_seed(7)
+        w1_buf = (torch.randn(g, 2 * ffn, h, generator=gen) * 0.1).to(torch.bfloat16)
+        w2_buf = (torch.randn(g, h, ffn, generator=gen) * 0.1).to(torch.bfloat16)
+        # Reverse-contiguous layout (Megatron DDP layout)
+        w1_rev = [w1_buf[g - 1 - i] for i in range(g)]
+        w2_rev = [w2_buf[g - 1 - i] for i in range(g)]
+
+        counts = torch.tensor([2, 0, 5, 1], dtype=torch.int64)
+        n_valid = int(counts.sum().item())
+        x = torch.randn(n_valid, h, generator=gen).to(torch.bfloat16)
+        probs = torch.rand(n_valid, generator=gen).to(torch.float32)
+
+        for use_te_act in (True, False):
+            mlp = _MockMLP(w1_rev, w2_rev, use_te_act=use_te_act)
+            model = _MockModel(mlp)
+            ctrl = install_deepgemm_experts(
+                model,
+                grouped_linear_module=gl_mod,
+                gemm_fn=_fake_contig_gemm,
+                masked_gemm_fn=_fake_masked_gemm,
+                weighted_swiglu_fn=_fake_swiglu,
+                masked_eval=True,
+                te_grouped_mlp_cls=_MockMLP,
+            )
+            try:
+                with torch.no_grad():
+                    out = ctrl.try_run_masked_eval_mlp(mlp, x, counts, probs)
+                self.assertIsNotNone(out)
+                # Reference expert-by-expert computation
+                parts = []
+                off = 0
+                for e, cnt in enumerate(counts.tolist()):
+                    if cnt == 0:
+                        continue
+                    xe = x[off : off + cnt]
+                    pe = probs[off : off + cnt].unsqueeze(-1)
+                    y1 = (xe.float() @ w1_rev[e].float().t()).to(torch.bfloat16)
+                    if use_te_act:
+                        act = (_clamped_act(y1) * pe).to(torch.bfloat16)
+                    else:
+                        act = _fake_swiglu(y1, None, pe)
+                    y2 = (act.float() @ w2_rev[e].float().t()).to(torch.bfloat16)
+                    parts.append(y2)
+                    off += cnt
+                ref = torch.cat(parts, dim=0)
+                self.assertTrue(torch.equal(out, ref))
+                snap = ctrl.snapshot_counts()
+                self.assertEqual(snap["eval.deepgemm_forward"], 2)
+                self.assertEqual(snap["eval.deepgemm_masked_forward"], 2)
+                self.assertEqual(snap["eval.deepgemm_masked_bucket_64"], 1)
+                self.assertEqual(snap["eval.deepgemm_masked_valid_tokens"], n_valid)
+
+                # Empty token boundary returns empty tensor with 0 shape[0].
+                with torch.no_grad():
+                    out_empty = ctrl.try_run_masked_eval_mlp(
+                        mlp,
+                        torch.empty((0, h), dtype=torch.bfloat16),
+                        torch.zeros(g, dtype=torch.int64),
+                        torch.empty((0,), dtype=torch.float32),
+                    )
+                self.assertIsNotNone(out_empty)
+                self.assertEqual(tuple(out_empty.shape), (0, h))
+
+                # Above max_tokens (e.g. prefill 300 > 256) returns None to fall back to contiguous.
+                with torch.no_grad():
+                    self.assertIsNone(
+                        ctrl.try_run_masked_eval_mlp(
+                            mlp,
+                            torch.zeros((300, h), dtype=torch.bfloat16),
+                            torch.tensor([75, 75, 75, 75], dtype=torch.int64),
+                            torch.ones((300,), dtype=torch.float32),
+                        )
+                    )
+
+                # Training mode or grad-enabled returns None (never takes eval masked path).
+                mlp.training = True
+                with torch.no_grad():
+                    self.assertIsNone(ctrl.try_run_masked_eval_mlp(mlp, x, counts, probs))
+                mlp.training = False
+                with torch.enable_grad():
+                    self.assertIsNone(ctrl.try_run_masked_eval_mlp(mlp, x, counts, probs))
+            finally:
+                ctrl.uninstall()
+            self.assertFalse(hasattr(mlp, "_megatron_kl0_deepgemm_ctrl"))
+
+    def test_split_moe_graph_detection_and_execution_cpu(self):
+        import torch
+
+        from megatron_kl0.rollout.graph_decode import PiecewiseGraphDecoder, _can_split_moe_graph
+
+        calls = []
+
+        class _FakeTD:
+            def combine_postprocess(self, x):
+                calls.append("combine_postprocess")
+                return x + 10.0
+
+        class _FakeSplitMoE:
+            def __init__(self, *, overlap=False, latent=None):
+                self.shared_expert_overlap = overlap
+                self.config = types.SimpleNamespace(
+                    moe_latent_size=latent,
+                    moe_megakernel_backend=None,
+                )
+                self.fwd_execution_map = ("route", "expert_compute", "postprocess")
+                self.token_dispatcher = _FakeTD()
+
+            def select_token_dispatcher(self):
+                calls.append("select_token_dispatcher")
+
+            def shared_experts_compute(self, x):
+                calls.append("shared_experts_compute")
+                return x * 2.0
+
+            def route(self, x):
+                calls.append("route")
+                return torch.ones((x.shape[0], 4)), torch.ones((x.shape[0], 4), dtype=torch.bool)
+
+            def preprocess(self, x, probs, rmap):
+                calls.append("preprocess")
+                return x, probs
+
+            def dispatch(self, x, probs):
+                calls.append("dispatch")
+                return x, probs
+
+            def routed_experts_compute(self, x, probs):
+                calls.append("routed_experts_compute")
+                return x * 3.0, None
+
+            def combine(self, x):
+                calls.append("combine")
+                return x
+
+        mlp_ok = _FakeSplitMoE()
+        self.assertTrue(_can_split_moe_graph(mlp_ok))
+        self.assertFalse(_can_split_moe_graph(_FakeSplitMoE(overlap=True)))
+        self.assertFalse(_can_split_moe_graph(_FakeSplitMoE(latent=512)))
+
+        dec = PiecewiseGraphDecoder.__new__(PiecewiseGraphDecoder)
+        dec._moe_split_graph = (True,)
+        dec.moe_in = torch.ones((4, 1, 8))
+        dec.moe_out = torch.zeros((4, 1, 8))
+        dec.moe_shared_out = {}
+        dec.moe_probs = {}
+        dec.moe_routing_map = {}
+        dec.h_streams = torch.zeros((4, 1, 8))
+        dec.post_f = [torch.ones((4, 1, 1))]
+        dec.res_f = [torch.ones((4, 1, 1, 1))]
+        layer = types.SimpleNamespace(
+            mlp=mlp_ok,
+            pre_mlp_layernorm=lambda x: x,
+        )
+        dec.layers = [layer]
+        dec._run_mhc_pre = lambda *a, **kw: torch.full((4, 1, 8), 5.0)
+        dec._ensure_moe_split_buffers()
+        self.assertIn(0, dec.moe_shared_out)
+        self.assertEqual(tuple(dec.moe_shared_out[0].shape), (4, 1, 8))
+        calls.clear()
+
+        # Verify split pre -> dynamic -> post matches full MoE semantics:
+        # moe_in = 5.0; shared = 10.0; routed = 5.0 * 3.0 + 10.0 = 25.0; sum = 35.0.
+        dec._op_moe_pre(0)
+        hs, pr = mlp_ok.preprocess(dec.moe_in, dec.moe_probs[0], dec.moe_routing_map[0])
+        disp, pr = mlp_ok.dispatch(hs, pr)
+        out_m, bias_m = mlp_ok.routed_experts_compute(disp, pr)
+        self.assertIsNone(bias_m)
+        out_m = mlp_ok.combine(out_m)
+        out_m = mlp_ok.token_dispatcher.combine_postprocess(out_m)
+        dec.moe_out.copy_(out_m)
+        fake_g5n = types.SimpleNamespace(mhc_post=lambda out, h, pf, rf: out)
+        with patch("megatron_kl0.rollout.graph_decode.glm5.get_glm5_layer_module", return_value=fake_g5n):
+            final = dec._op_moe_post(0)
+        self.assertTrue(torch.allclose(final, torch.full((4, 1, 8), 35.0)))
+        self.assertEqual(
+            calls,
+            [
+                "shared_experts_compute",
+                "route",
+                "preprocess",
+                "dispatch",
+                "routed_experts_compute",
+                "combine",
+                "combine_postprocess",
+            ],
+        )
+
+
+@unittest.skipUnless(_has_cuda_and_deep_gemm(), "CUDA + deep_gemm required for real masked GPU bit-exactness test")
+class TestStage2MaskedDeepGemmGPU(unittest.TestCase):
+    def test_real_masked_vs_contiguous_zero_bit_diff_and_live_updates(self):
+        import deep_gemm
+        import torch
+        import torch.nn.functional as F
+
+        from megatron_kl0.kernels.deepgemm_moe import install_deepgemm_experts
+
+        device = torch.device("cuda:0")
+        g, h, ffn = 8, 256, 128
+
+        def _clamped_act(x):
+            gate, up = x.float().chunk(2, dim=-1)
+            return (F.silu(gate.clamp(max=7.0)) * up.clamp(-7.0, 7.0)).to(x.dtype)
+
+        gl_mod = types.SimpleNamespace(general_grouped_gemm=lambda *a, **kw: None)
+
+        class _MockLin:
+            def __init__(self, weights):
+                self._weights = weights
+                self.apply_bias = False
+                self.fp8 = False
+                self.sequence_parallel = False
+
+            def _get_weight_tensors(self):
+                return self._weights
+
+            def forward(self, *a, **kw):
+                raise AssertionError("contiguous linear should not run on masked path")
+
+        class _MockMLP:
+            def __init__(self, w1, w2):
+                self.training = False
+                self._with_fused_impl = False
+                self._use_grouped_tensor = False
+                self.offload_expert_fc1 = False
+                self.offload_moe_act = False
+                self.config = types.SimpleNamespace(
+                    fp8=None,
+                    fp4=None,
+                    moe_apply_probs_on_input=False,
+                    use_te_activation_func=True,
+                    bias_activation_fusion=False,
+                    gated_linear_unit=True,
+                    moe_mlp_glu_interleave_size=None,
+                )
+                self.activation_func = _clamped_act
+                self.linear_fc1 = _MockLin(w1)
+                self.linear_fc2 = _MockLin(w2)
+
+        class _MockModel:
+            def __init__(self, mlp):
+                self.mlp = mlp
+
+            def modules(self):
+                return [self, self.mlp]
+
+        gen = torch.Generator(device=device).manual_seed(2026)
+        w1_buf = (torch.randn(g, 2 * ffn, h, dtype=torch.bfloat16, device=device, generator=gen) * 0.05).contiguous()
+        w2_buf = (torch.randn(g, h, ffn, dtype=torch.bfloat16, device=device, generator=gen) * 0.05).contiguous()
+        w1_rev = [w1_buf[g - 1 - i] for i in range(g)]
+        w2_rev = [w2_buf[g - 1 - i] for i in range(g)]
+
+        mlp = _MockMLP(w1_rev, w2_rev)
+        model = _MockModel(mlp)
+        ctrl = install_deepgemm_experts(
+            model,
+            grouped_linear_module=gl_mod,
+            te_grouped_mlp_cls=_MockMLP,
+            masked_eval=True,
+            configure_jit_cache=False,
+        )
+        try:
+            for counts_list in (
+                [5, 0, 11, 3, 0, 9, 2, 6],      # N=36 -> bucket 64
+                [16, 8, 12, 14, 10, 9, 11, 15],  # N=95 -> bucket 128
+                [25, 30, 18, 22, 19, 28, 21, 17],  # N=180 -> bucket 256
+            ):
+                counts = torch.tensor(counts_list, dtype=torch.int64, device=device)
+                n_valid = sum(counts_list)
+                x = torch.randn(n_valid, h, dtype=torch.bfloat16, device=device, generator=gen)
+                probs = torch.rand(n_valid, dtype=torch.float32, device=device, generator=gen)
+
+                # Reference: training floor>=256 contiguous DeepGEMM + ClampedSwiGLU
+                pad_sizes = [max(256, ((c + 127) // 128) * 128) if c > 0 else 0 for c in counts_list]
+                total_pad = sum(pad_sizes)
+                x_pad = torch.zeros((total_pad, h), dtype=torch.bfloat16, device=device)
+                p_pad = torch.zeros((total_pad, 1), dtype=torch.float32, device=device)
+                idx_list = []
+                ids_list = []
+                in_off = 0
+                pad_off = 0
+                for e, (c, p) in enumerate(zip(counts_list, pad_sizes, strict=True)):
+                    if c > 0:
+                        x_pad[pad_off : pad_off + c].copy_(x[in_off : in_off + c])
+                        p_pad[pad_off : pad_off + c, 0].copy_(probs[in_off : in_off + c])
+                        idx_list.extend(range(pad_off, pad_off + c))
+                        ids_list.extend([g - 1 - e] * p)
+                    in_off += c
+                    pad_off += p
+                ids = torch.tensor(ids_list, dtype=torch.int32, device=device)
+                ix = torch.tensor(idx_list, dtype=torch.long, device=device)
+                fc1_pad = torch.empty((total_pad, 2 * ffn), dtype=torch.bfloat16, device=device)
+                deep_gemm.m_grouped_bf16_gemm_nt_contiguous(x_pad, w1_buf, fc1_pad, ids)
+                act_pad = (_clamped_act(fc1_pad) * p_pad).to(torch.bfloat16)
+                out_pad = torch.empty((total_pad, h), dtype=torch.bfloat16, device=device)
+                deep_gemm.m_grouped_bf16_gemm_nt_contiguous(act_pad, w2_buf, out_pad, ids)
+                ref = out_pad.index_select(0, ix)
+
+                with torch.no_grad():
+                    got = ctrl.try_run_masked_eval_mlp(mlp, x, counts, probs)
+                torch.cuda.synchronize(device)
+                self.assertIsNotNone(got)
+                self.assertTrue(
+                    torch.equal(got.view(torch.int16), ref.view(torch.int16)),
+                    f"Non-zero bit diff for N={n_valid}: max_abs={(got.float() - ref.float()).abs().max().item()}",
+                )
+
+            # Live optimizer update visibility test
+            counts = torch.tensor([4, 0, 8, 2, 0, 6, 1, 3], dtype=torch.int64, device=device)
+            x = torch.randn(24, h, dtype=torch.bfloat16, device=device, generator=gen)
+            probs = torch.rand(24, dtype=torch.float32, device=device, generator=gen)
+            with torch.no_grad():
+                before = ctrl.try_run_masked_eval_mlp(mlp, x, counts, probs).clone()
+                w1_rev[2].add_(0.25)
+                after = ctrl.try_run_masked_eval_mlp(mlp, x, counts, probs)
+            torch.cuda.synchronize(device)
+            self.assertFalse(torch.equal(before, after))
+        finally:
+            ctrl.uninstall()
+
+
 if __name__ == "__main__":
     unittest.main()

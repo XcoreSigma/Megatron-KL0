@@ -48,13 +48,32 @@ def install_fast(
         return view
 
     def padded(self, permuted_local_hidden_states, tokens_per_expert, permuted_probs, *args, **kwargs):
-        counts = tokens_per_expert.tolist() if isinstance(tokens_per_expert, torch.Tensor) else list(tokens_per_expert)
         mode = (
             (train_mode or os.getenv("TRAIN_PAD", "floor"))
             if self.training
             else (eval_mode or os.getenv("MOE_PAD", "active"))
         )
         row_stats = parse_bool_env("ROW_STATS", False)
+        if (
+            not self.training
+            and not torch.is_grad_enabled()
+            and not row_stats
+            and not args
+            and not kwargs
+            and mode in ("active", "floor")
+        ):
+            ctrl = getattr(self, "_megatron_kl0_deepgemm_ctrl", None)
+            if ctrl is not None:
+                masked_out = ctrl.try_run_masked_eval_mlp(
+                    self,
+                    permuted_local_hidden_states,
+                    tokens_per_expert,
+                    permuted_probs,
+                )
+                if masked_out is not None:
+                    return masked_out, None
+
+        counts = tokens_per_expert.tolist() if isinstance(tokens_per_expert, torch.Tensor) else list(tokens_per_expert)
         if mode == "native":
             if row_stats:
                 fixed_moe.stats.append((self.training, counts, counts))
