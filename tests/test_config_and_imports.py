@@ -3,10 +3,19 @@ import ast
 from dataclasses import fields
 import os
 from pathlib import Path
+import stat
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from megatron_kl0.config import KL0Config
+from megatron_kl0.config import (
+    COMPAT_MOE_DISPATCHER,
+    COMPAT_MOE_EXPERT_GEMM,
+    DEFAULT_MOE_DISPATCHER,
+    DEFAULT_MOE_EXPERT_GEMM,
+    KL0Config,
+    configure_deepgemm_jit_cache,
+)
 
 
 class TestConfigAndIntegrity(unittest.TestCase):
@@ -22,8 +31,10 @@ class TestConfigAndIntegrity(unittest.TestCase):
         self.assertTrue(cfg.fast_moe_pad)
         self.assertTrue(cfg.piecewise_graph_decode)
         self.assertTrue(cfg.moe_mask_dummy)
-        self.assertEqual(cfg.moe_dispatcher, "alltoall")
-        self.assertEqual(cfg.moe_expert_gemm, "te")
+        self.assertEqual(cfg.moe_dispatcher, DEFAULT_MOE_DISPATCHER)
+        self.assertEqual(cfg.moe_expert_gemm, DEFAULT_MOE_EXPERT_GEMM)
+        self.assertEqual(cfg.moe_dispatcher, "deepep")
+        self.assertEqual(cfg.moe_expert_gemm, "deepgemm")
 
     def test_legacy_positional_argument_order_preserved(self):
         # Positional construction from a363422 must keep all legacy slots intact
@@ -119,6 +130,8 @@ class TestConfigAndIntegrity(unittest.TestCase):
             and default_cfg.triton_det_logprob
         )
         self.assertEqual(default_cfg.rollout_backend, "piecewise_graph")
+        self.assertEqual(default_cfg.moe_dispatcher, DEFAULT_MOE_DISPATCHER)
+        self.assertEqual(default_cfg.moe_expert_gemm, DEFAULT_MOE_EXPERT_GEMM)
 
         compat = KL0Config.preset("compat")
         self.assertFalse(compat.fast_mhc)
@@ -128,23 +141,73 @@ class TestConfigAndIntegrity(unittest.TestCase):
         self.assertFalse(compat.piecewise_graph_decode)
         self.assertFalse(compat.moe_mask_dummy)
         self.assertEqual(compat.rollout_backend, "seq")
+        self.assertEqual(compat.moe_dispatcher, COMPAT_MOE_DISPATCHER)
+        self.assertEqual(compat.moe_expert_gemm, COMPAT_MOE_EXPERT_GEMM)
+
+        clean_moe_keys = ("KL0_PRESET", "ROLLOUT_BACKEND", "MOE_DISPATCHER", "MOE_EXPERT_GEMM", "PIECEWISE_GRAPH")
+
+        with patch.dict(os.environ, {}, clear=False):
+            for k in clean_moe_keys:
+                os.environ.pop(k, None)
+            cfg_default_env = KL0Config.from_env()
+        self.assertEqual(cfg_default_env.moe_dispatcher, "deepep")
+        self.assertEqual(cfg_default_env.moe_expert_gemm, "deepgemm")
+
+        # Single-flag overrides on top of default preset.
+        with patch.dict(os.environ, {"MOE_DISPATCHER": "alltoall"}, clear=False):
+            for k in ("KL0_PRESET", "ROLLOUT_BACKEND", "MOE_EXPERT_GEMM"):
+                os.environ.pop(k, None)
+            cfg_only_disp = KL0Config.from_env()
+        self.assertEqual((cfg_only_disp.moe_dispatcher, cfg_only_disp.moe_expert_gemm), ("alltoall", "deepgemm"))
+
+        with patch.dict(os.environ, {"MOE_EXPERT_GEMM": "te"}, clear=False):
+            for k in ("KL0_PRESET", "ROLLOUT_BACKEND", "MOE_DISPATCHER"):
+                os.environ.pop(k, None)
+            cfg_only_gemm = KL0Config.from_env()
+        self.assertEqual((cfg_only_gemm.moe_dispatcher, cfg_only_gemm.moe_expert_gemm), ("deepep", "te"))
 
         with patch.dict(os.environ, {"KL0_PRESET": "compat", "MEM_FRACTION": "0.75"}, clear=False):
-            os.environ.pop("ROLLOUT_BACKEND", None)
+            for k in ("ROLLOUT_BACKEND", "MOE_DISPATCHER", "MOE_EXPERT_GEMM"):
+                os.environ.pop(k, None)
             cfg = KL0Config.from_env()
         self.assertFalse(cfg.fast_mhc)
         self.assertFalse(cfg.triton_det_logprob)
         self.assertEqual(cfg.rollout_backend, "seq")
+        self.assertEqual((cfg.moe_dispatcher, cfg.moe_expert_gemm), ("alltoall", "te"))
         self.assertAlmostEqual(cfg.mem_fraction, 0.75)
 
+        # Single-flag override on top of compat preset.
+        with patch.dict(os.environ, {"KL0_PRESET": "compat", "MOE_DISPATCHER": "deepep"}, clear=False):
+            for k in ("ROLLOUT_BACKEND", "MOE_EXPERT_GEMM"):
+                os.environ.pop(k, None)
+            cfg_compat_ep = KL0Config.from_env()
+        self.assertEqual((cfg_compat_ep.moe_dispatcher, cfg_compat_ep.moe_expert_gemm), ("deepep", "te"))
+
+        # native_train defaults to alltoall + te, honors explicit MOE_DISPATCHER=deepep, rejects deepgemm.
         with patch.dict(os.environ, {"ROLLOUT_BACKEND": "native_train"}, clear=False):
+            for k in ("KL0_PRESET", "MOE_DISPATCHER", "MOE_EXPERT_GEMM"):
+                os.environ.pop(k, None)
             cfg_native = KL0Config.from_env()
         self.assertEqual(cfg_native.rollout_backend, "native_train")
+        self.assertEqual((cfg_native.moe_dispatcher, cfg_native.moe_expert_gemm), ("alltoall", "te"))
+
+        with patch.dict(os.environ, {"ROLLOUT_BACKEND": "native_train", "MOE_DISPATCHER": "deepep"}, clear=False):
+            for k in ("KL0_PRESET", "MOE_EXPERT_GEMM"):
+                os.environ.pop(k, None)
+            cfg_native_ep = KL0Config.from_env()
+        self.assertEqual((cfg_native_ep.moe_dispatcher, cfg_native_ep.moe_expert_gemm), ("deepep", "te"))
+
+        with patch.dict(os.environ, {"ROLLOUT_BACKEND": "native_train", "MOE_EXPERT_GEMM": "deepgemm"}, clear=False):
+            os.environ.pop("KL0_PRESET", None)
+            with self.assertRaisesRegex(ValueError, "MOE_EXPERT_GEMM=te"):
+                KL0Config.from_env()
 
         with patch.dict(os.environ, {"PIECEWISE_GRAPH": "0", "ROLLOUT_BACKEND": ""}, clear=False):
-            os.environ.pop("KL0_PRESET", None)
+            for k in ("KL0_PRESET", "MOE_DISPATCHER", "MOE_EXPERT_GEMM"):
+                os.environ.pop(k, None)
             cfg_eager = KL0Config.from_env()
         self.assertEqual(cfg_eager.rollout_backend, "batched_eager")
+        self.assertEqual((cfg_eager.moe_dispatcher, cfg_eager.moe_expert_gemm), ("deepep", "deepgemm"))
 
         with self.assertRaises(ValueError):
             KL0Config.preset("nonexistent")
@@ -166,12 +229,86 @@ class TestConfigAndIntegrity(unittest.TestCase):
             KL0Config(moe_dispatcher="hybridep").validate()
         with self.assertRaises(ValueError):
             KL0Config(moe_expert_gemm="cutlass").validate()
+        with self.assertRaisesRegex(ValueError, "MOE_EXPERT_GEMM=te"):
+            KL0Config(rollout_backend="native_train").validate()
         with self.assertRaises(ValueError):
             KL0Config(moe_expert_gemm="deepgemm", train_moe_pad="native").validate()
         with self.assertRaises(ValueError):
             KL0Config(moe_expert_gemm="deepgemm", rollout_moe_pad="native").validate()
         with self.assertRaises(ValueError):
             KL0Config(moe_expert_gemm="deepgemm", train_moe_pad="fixed", moe_capacity_rows=100).validate()
+
+    def test_deepgemm_jit_cache_configuration_reuse_and_isolation(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # 1. Explicit DG_JIT_CACHE_DIR in default reuse mode is respected & created.
+            explicit = td_path / "shared_dg_cache"
+            env = {"DG_JIT_CACHE_DIR": str(explicit)}
+            with patch.dict(os.environ, env, clear=False):
+                os.environ.pop("MEGATRON_KL0_DEEPGEMM_CACHE_MODE", None)
+                info = configure_deepgemm_jit_cache()
+                self.assertEqual(Path(info["path"]).resolve(), explicit.resolve())
+                self.assertEqual(info["mode"], "explicit")
+                self.assertTrue(info["reusable"])
+                self.assertEqual(Path(os.environ["DG_JIT_CACHE_DIR"]).resolve(), explicit.resolve())
+                self.assertTrue(explicit.is_dir())
+
+            # 2. Unset DG_JIT_CACHE_DIR in reuse mode uses XDG_CACHE_HOME/megatron-kl0/deepgemm_jit.
+            xdg = td_path / "xdg"
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": str(xdg)}, clear=False):
+                os.environ.pop("DG_JIT_CACHE_DIR", None)
+                os.environ.pop("MEGATRON_KL0_DEEPGEMM_CACHE_MODE", None)
+                info = configure_deepgemm_jit_cache()
+                expected = (xdg / "megatron-kl0" / "deepgemm_jit").resolve()
+                self.assertEqual(Path(info["path"]).resolve(), expected)
+                self.assertEqual(info["mode"], "default_reusable")
+                self.assertTrue(info["reusable"])
+                self.assertEqual(Path(os.environ["DG_JIT_CACHE_DIR"]).resolve(), expected)
+
+            # 3. Isolated mode with unset DG_JIT_CACHE_DIR creates a fresh 0o700 dir under isolated_root.
+            iso_root = td_path / "run_iso"
+            with patch.dict(os.environ, {"MEGATRON_KL0_DEEPGEMM_CACHE_MODE": "isolated"}, clear=False):
+                os.environ.pop("DG_JIT_CACHE_DIR", None)
+                info = configure_deepgemm_jit_cache(isolated_root=iso_root)
+                iso_dir = Path(info["path"])
+                self.assertFalse(info["reusable"])
+                self.assertEqual(info["mode"], "isolated")
+                self.assertTrue(str(iso_dir.resolve()).startswith(str(iso_root.resolve())))
+                self.assertEqual(stat.S_IMODE(iso_dir.stat().st_mode), 0o700)
+
+            # 4. Isolated mode with explicit empty dir succeeds; non-empty dir fails closed!
+            empty_iso = td_path / "empty_iso"
+            empty_iso.mkdir()
+            with patch.dict(
+                os.environ,
+                {"DG_JIT_CACHE_DIR": str(empty_iso), "MEGATRON_KL0_DEEPGEMM_CACHE_MODE": "isolated"},
+                clear=False,
+            ):
+                info = configure_deepgemm_jit_cache()
+                self.assertEqual(Path(info["path"]).resolve(), empty_iso.resolve())
+                self.assertEqual(info["mode"], "explicit_isolated")
+                self.assertFalse(info["reusable"])
+            (empty_iso / "stale.cubin").write_text("x")
+            with patch.dict(
+                os.environ,
+                {"DG_JIT_CACHE_DIR": str(empty_iso), "MEGATRON_KL0_DEEPGEMM_CACHE_MODE": "isolated"},
+                clear=False,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "empty"):
+                    configure_deepgemm_jit_cache()
+
+            # 5. File path instead of directory fails closed with actionable hint.
+            file_path = td_path / "not_a_dir"
+            file_path.write_text("x")
+            with patch.dict(os.environ, {"DG_JIT_CACHE_DIR": str(file_path)}, clear=False):
+                os.environ.pop("MEGATRON_KL0_DEEPGEMM_CACHE_MODE", None)
+                with self.assertRaisesRegex(RuntimeError, "MOE_EXPERT_GEMM=te"):
+                    configure_deepgemm_jit_cache()
+
+            # 6. Invalid mode fails closed.
+            with patch.dict(os.environ, {"MEGATRON_KL0_DEEPGEMM_CACHE_MODE": "bad"}, clear=False):
+                with self.assertRaisesRegex(ValueError, "MEGATRON_KL0_DEEPGEMM_CACHE_MODE"):
+                    configure_deepgemm_jit_cache()
 
     def test_all_python_sources_parse_cleanly(self):
         repo_root = Path(__file__).resolve().parent.parent

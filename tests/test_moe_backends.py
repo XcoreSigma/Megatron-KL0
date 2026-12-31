@@ -12,6 +12,10 @@ import unittest
 from unittest.mock import patch
 
 from megatron_kl0 import (
+    COMPAT_MOE_DISPATCHER,
+    COMPAT_MOE_EXPERT_GEMM,
+    DEFAULT_MOE_DISPATCHER,
+    DEFAULT_MOE_EXPERT_GEMM,
     KL0Config,
     KL0Engine,
     RuntimeContext,
@@ -104,6 +108,10 @@ class TestMoEBackendConfigAndScripts(unittest.TestCase):
     def test_dispatcher_args_and_constants(self):
         self.assertEqual(VALID_MOE_DISPATCHERS, ("alltoall", "deepep"))
         self.assertEqual(VALID_MOE_EXPERT_GEMMS, ("te", "deepgemm"))
+        self.assertEqual(DEFAULT_MOE_DISPATCHER, "deepep")
+        self.assertEqual(DEFAULT_MOE_EXPERT_GEMM, "deepgemm")
+        self.assertEqual(COMPAT_MOE_DISPATCHER, "alltoall")
+        self.assertEqual(COMPAT_MOE_EXPERT_GEMM, "te")
         self.assertEqual(
             megatron_dispatcher_args("alltoall"),
             ("--moe-token-dispatcher-type", "alltoall"),
@@ -137,8 +145,11 @@ class TestMoEBackendConfigAndScripts(unittest.TestCase):
             torchrun_stub = fake_bin / "torchrun"
             torchrun_stub.write_text(
                 "#!/bin/bash\n"
+                "echo KL0_PRESET=${KL0_PRESET-<UNSET>}\n"
                 "echo MOE_DISPATCHER=${MOE_DISPATCHER-<UNSET>}\n"
                 "echo MOE_EXPERT_GEMM=${MOE_EXPERT_GEMM-<UNSET>}\n"
+                "echo DG_JIT_CACHE_DIR=${DG_JIT_CACHE_DIR-<UNSET>}\n"
+                "echo MEGATRON_KL0_DEEPGEMM_CACHE_MODE=${MEGATRON_KL0_DEEPGEMM_CACHE_MODE-<UNSET>}\n"
                 "echo ARGS=$*\n"
             )
             torchrun_stub.chmod(0o755)
@@ -152,14 +163,60 @@ class TestMoEBackendConfigAndScripts(unittest.TestCase):
 
             for script_name in ("run_e2e.sh", "run_kl0.sh"):
                 script = repo_root / "scripts" / script_name
-                # Default arm stays alltoall + te.
+                # Default arm enables DeepEP + DeepGEMM.
                 env_default = dict(base_env, RUN_DIR=str(td_path / f"{script_name}_default"))
                 out = subprocess.check_output(["bash", str(script)], env=env_default, text=True)
                 parsed = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
-                self.assertEqual(parsed["MOE_DISPATCHER"], "alltoall")
-                self.assertEqual(parsed["MOE_EXPERT_GEMM"], "te")
-                self.assertIn("--moe-token-dispatcher-type alltoall", parsed["ARGS"])
-                self.assertNotIn("--moe-enable-deepep", parsed["ARGS"])
+                self.assertEqual(parsed["KL0_PRESET"], "default")
+                self.assertEqual(parsed["MOE_DISPATCHER"], "deepep")
+                self.assertEqual(parsed["MOE_EXPERT_GEMM"], "deepgemm")
+                self.assertIn(
+                    "--moe-token-dispatcher-type flex --moe-enable-deepep --moe-flex-dispatcher-backend deepep",
+                    parsed["ARGS"],
+                )
+
+                # compat preset defaults to alltoall + te.
+                env_compat = dict(base_env, RUN_DIR=str(td_path / f"{script_name}_compat"), KL0_PRESET="compat")
+                out_c = subprocess.check_output(["bash", str(script)], env=env_compat, text=True)
+                p_c = dict(line.split("=", 1) for line in out_c.splitlines() if "=" in line)
+                self.assertEqual(p_c["MOE_DISPATCHER"], "alltoall")
+                self.assertEqual(p_c["MOE_EXPERT_GEMM"], "te")
+                self.assertIn("--moe-token-dispatcher-type alltoall", p_c["ARGS"])
+                self.assertNotIn("--moe-enable-deepep", p_c["ARGS"])
+
+                # Single-flag overrides are honored cleanly.
+                env_s1 = dict(base_env, RUN_DIR=str(td_path / f"{script_name}_s1"), MOE_DISPATCHER="alltoall")
+                p_s1 = dict(
+                    line.split("=", 1)
+                    for line in subprocess.check_output(["bash", str(script)], env=env_s1, text=True).splitlines()
+                    if "=" in line
+                )
+                self.assertEqual((p_s1["MOE_DISPATCHER"], p_s1["MOE_EXPERT_GEMM"]), ("alltoall", "deepgemm"))
+
+                env_s2 = dict(base_env, RUN_DIR=str(td_path / f"{script_name}_s2"), MOE_EXPERT_GEMM="te")
+                p_s2 = dict(
+                    line.split("=", 1)
+                    for line in subprocess.check_output(["bash", str(script)], env=env_s2, text=True).splitlines()
+                    if "=" in line
+                )
+                self.assertEqual((p_s2["MOE_DISPATCHER"], p_s2["MOE_EXPERT_GEMM"]), ("deepep", "te"))
+
+                env_s3 = dict(
+                    base_env,
+                    RUN_DIR=str(td_path / f"{script_name}_s3"),
+                    KL0_PRESET="compat",
+                    MOE_DISPATCHER="deepep",
+                    DG_JIT_CACHE_DIR=str(td_path / "dg_cache"),
+                    MEGATRON_KL0_DEEPGEMM_CACHE_MODE="isolated",
+                )
+                p_s3 = dict(
+                    line.split("=", 1)
+                    for line in subprocess.check_output(["bash", str(script)], env=env_s3, text=True).splitlines()
+                    if "=" in line
+                )
+                self.assertEqual((p_s3["MOE_DISPATCHER"], p_s3["MOE_EXPERT_GEMM"]), ("deepep", "te"))
+                self.assertEqual(p_s3["DG_JIT_CACHE_DIR"], str(td_path / "dg_cache"))
+                self.assertEqual(p_s3["MEGATRON_KL0_DEEPGEMM_CACHE_MODE"], "isolated")
 
                 # All 4 combinations pass exact dispatcher CLI flags & env vars.
                 for disp in ("alltoall", "deepep"):
@@ -183,6 +240,15 @@ class TestMoEBackendConfigAndScripts(unittest.TestCase):
                             self.assertIn("--moe-token-dispatcher-type alltoall", p_arm["ARGS"])
 
                 # Invalid values fail closed before torchrun.
+                bad_p = subprocess.run(
+                    ["bash", str(script)],
+                    env=dict(base_env, RUN_DIR=str(td_path / f"{script_name}_bad_p"), KL0_PRESET="bogus"),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(bad_p.returncode, 0)
+                self.assertIn("Unsupported KL0_PRESET", bad_p.stderr)
+
                 bad_d = subprocess.run(
                     ["bash", str(script)],
                     env=dict(base_env, RUN_DIR=str(td_path / f"{script_name}_bad_d"), MOE_DISPATCHER="hybridep"),
@@ -200,6 +266,33 @@ class TestMoEBackendConfigAndScripts(unittest.TestCase):
                 )
                 self.assertNotEqual(bad_g.returncode, 0)
                 self.assertIn("Unsupported MOE_EXPERT_GEMM", bad_g.stderr)
+
+            # run_e2e.sh native_train defaults to alltoall + te, allows MOE_DISPATCHER=deepep, rejects deepgemm.
+            e2e = repo_root / "scripts" / "run_e2e.sh"
+            p_nt = dict(
+                line.split("=", 1)
+                for line in subprocess.check_output(
+                    ["bash", str(e2e)],
+                    env=dict(base_env, RUN_DIR=str(td_path / "e2e_nt"), ROLLOUT_BACKEND="native_train"),
+                    text=True,
+                ).splitlines()
+                if "=" in line
+            )
+            self.assertEqual((p_nt["MOE_DISPATCHER"], p_nt["MOE_EXPERT_GEMM"]), ("alltoall", "te"))
+
+            bad_nt = subprocess.run(
+                ["bash", str(e2e)],
+                env=dict(
+                    base_env,
+                    RUN_DIR=str(td_path / "e2e_nt_bad"),
+                    ROLLOUT_BACKEND="native_train",
+                    MOE_EXPERT_GEMM="deepgemm",
+                ),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_nt.returncode, 0)
+            self.assertIn("MOE_EXPERT_GEMM=te", bad_nt.stderr)
 
 
 class TestDispatcherVerificationAndObserver(unittest.TestCase):
@@ -268,10 +361,13 @@ class TestDispatcherVerificationAndObserver(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "conflicts with built Megatron args"):
             verify_moe_dispatcher(a2a_model, "alltoall", args=ep_cfg)
 
-        # Negative 6: missing deep_ep module fails closed when check_deep_ep_import=True.
+        # Negative 6: missing deep_ep module fails closed with actionable hint when check_deep_ep_import=True.
         with patch.dict(sys.modules, {"deep_ep": None}):
-            with self.assertRaisesRegex(RuntimeError, "deep_ep"):
+            with self.assertRaises(RuntimeError) as cm:
                 verify_moe_dispatcher(ep_model, "deepep", args=ep_cfg, check_deep_ep_import=True)
+            self.assertIn("deep_ep", str(cm.exception))
+            self.assertIn("MOE_DISPATCHER=alltoall", str(cm.exception))
+            self.assertIn("KL0_PRESET=compat", str(cm.exception))
 
     def test_kl0_engine_passes_ctx_args_to_install_kl0(self):
         fake_args = types.SimpleNamespace(moe_token_dispatcher_type="alltoall")
@@ -310,8 +406,13 @@ class TestDispatcherVerificationAndObserver(unittest.TestCase):
         gl = types.SimpleNamespace(general_grouped_gemm=lambda: None)
         original = gl.general_grouped_gemm
         with tempfile.TemporaryDirectory() as tmp:
-            obs = MoEBackendObserver(None, KL0Config(), grouped_linear_module=gl,
-                                     evidence_dir=Path(tmp), rank=0)
+            obs = MoEBackendObserver(
+                None,
+                KL0Config(moe_dispatcher="alltoall", moe_expert_gemm="te"),
+                grouped_linear_module=gl,
+                evidence_dir=Path(tmp),
+                rank=0,
+            )
             with patch.object(obs, "flush_evidence", side_effect=OSError("full")):
                 with self.assertRaises(OSError):
                     obs.install()
@@ -738,6 +839,28 @@ class TestPaddingMaskAndDeepGemmCPU(unittest.TestCase):
         self.assertNotIn("forward", broken_mlp.linear_fc1.__dict__)
         self.assertIs(gl_mod.general_grouped_gemm, _orig_ggg)
 
+        # Missing deep_gemm or unsupported GPU compute capability fails closed with actionable hint.
+        with patch.dict(sys.modules, {"deep_gemm": None}):
+            with self.assertRaises(RuntimeError) as cm:
+                install_deepgemm_experts(
+                    model_a,
+                    grouped_linear_module=gl_mod,
+                    te_grouped_mlp_cls=_FakeTEGroupedMLP,
+                )
+            self.assertIn("MOE_EXPERT_GEMM=te", str(cm.exception))
+            self.assertIn("KL0_PRESET=compat", str(cm.exception))
+
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "get_device_capability", return_value=(8, 0)),
+        ):
+            from megatron_kl0.kernels.deepgemm_moe import _check_deep_gemm_gpu_support
+
+            with self.assertRaises(RuntimeError) as cm:
+                _check_deep_gemm_gpu_support()
+            self.assertIn("sm_80", str(cm.exception))
+            self.assertIn("MOE_EXPERT_GEMM=te", str(cm.exception))
+
 
 @unittest.skipUnless(_has_cuda_and_deep_gemm(), "requires CUDA and deep_gemm")
 class TestDeepGemmMoEGPU(unittest.TestCase):
@@ -907,6 +1030,61 @@ class TestDeepGemmMoEGPU(unittest.TestCase):
         self.assertTrue(torch.equal(outputs_before["fwd"], outputs_before["rev"]))
         self.assertTrue(torch.equal(outputs_before["fwd"], outputs_before["nc"]))
         self.assertEqual(te_calls, [])
+
+    def test_deepgemm_jit_cache_cross_process_reuse_and_isolation(self):
+        repo_src = str(Path(__file__).resolve().parents[1] / "src")
+        worker_code = (
+            "import json, os, time, torch, deep_gemm\n"
+            "from megatron_kl0 import configure_deepgemm_jit_cache\n"
+            "info = configure_deepgemm_jit_cache()\n"
+            "g, n, k, m = 4, 256, 256, 128\n"
+            "x = torch.randn(m, k, dtype=torch.bfloat16, device='cuda:0')\n"
+            "w = torch.randn(g, n, k, dtype=torch.bfloat16, device='cuda:0') * 0.05\n"
+            "out = torch.empty(m, n, dtype=torch.bfloat16, device='cuda:0')\n"
+            "ids = torch.zeros(m, dtype=torch.int32, device='cuda:0')\n"
+            "torch.cuda.synchronize()\n"
+            "t0 = time.perf_counter()\n"
+            "deep_gemm.m_grouped_bf16_gemm_nt_contiguous(x, w, out, ids)\n"
+            "torch.cuda.synchronize()\n"
+            "dt_ms = (time.perf_counter() - t0) * 1000.0\n"
+            "print(json.dumps({'path': info['path'], 'mode': info['mode'], 'dt_ms': dt_ms}))\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = Path(td) / "dg_shared_cache"
+            base_env = dict(os.environ)
+            base_env["PYTHONPATH"] = f"{repo_src}:{base_env.get('PYTHONPATH', '')}".rstrip(":")
+            base_env["DG_JIT_CACHE_DIR"] = str(cache_dir)
+            base_env["MEGATRON_KL0_DEEPGEMM_CACHE_MODE"] = "reuse"
+
+            import json as _json
+
+            # Cold subprocess compiles kernel into fresh DG_JIT_CACHE_DIR.
+            out_cold = subprocess.check_output(
+                [sys.executable, "-B", "-c", worker_code], env=base_env, text=True
+            ).strip().splitlines()[-1]
+            cold = _json.loads(out_cold)
+            entries_after_cold = sorted(p.name for p in (cache_dir / "cache").iterdir() if p.is_dir())
+            self.assertGreaterEqual(len(entries_after_cold), 1)
+            self.assertTrue(
+                all((cache_dir / "cache" / name / ".committed").exists() for name in entries_after_cold)
+            )
+
+            # Warm subprocess reuses compiled kernel with zero new cache entries and lower latency.
+            out_warm = subprocess.check_output(
+                [sys.executable, "-B", "-c", worker_code], env=base_env, text=True
+            ).strip().splitlines()[-1]
+            warm = _json.loads(out_warm)
+            entries_after_warm = sorted(p.name for p in (cache_dir / "cache").iterdir() if p.is_dir())
+            self.assertEqual(entries_after_warm, entries_after_cold)
+            self.assertLess(warm["dt_ms"], cold["dt_ms"])
+
+            # Isolated mode refuses to reuse the populated cache_dir.
+            iso_bad_env = dict(base_env, MEGATRON_KL0_DEEPGEMM_CACHE_MODE="isolated")
+            res_bad = subprocess.run(
+                [sys.executable, "-B", "-c", worker_code], env=iso_bad_env, capture_output=True, text=True
+            )
+            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertIn("empty", res_bad.stderr)
 
 
 if __name__ == "__main__":

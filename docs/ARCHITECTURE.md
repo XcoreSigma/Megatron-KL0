@@ -89,8 +89,8 @@ Key structural invariants:
   - Automatically preserves any attached `sparse_mla.sparse_mla_bwd` call observer (`integrations/megatron.attach_dsa_bwd_observer`) via `_megatron_kl0_rebind`.
   - Standalone DSA backward installation is also available via `install_dsa_backward(cfg)` (e.g. for `native_train` baselines).
 - **Two Explicit Presets (`KL0Config.preset` / `KL0_PRESET`)**:
-  - `default`: Fastest strict KL0 (`fast_mhc=True`, `fast_dsa=True`, `fast_moe_pad=True`, `triton_det_logprob=True`, `piecewise_graph_decode=True`, `moe_mask_dummy=True`, `rollout_backend="piecewise_graph"`).
-  - `compat`: Designed to match the historical `train-rows/floor` operator stack (`mhc_tiles`, `sparse_order`, `fixed_moe`, chunked `LP_CHUNK=1` logprob, sequential `CompactDSA` + `KdaRollout`). Verified on same-run sampler/trainer KL0 (`16:4`) before FLA pinning; step-by-step grad/param/Adam cross-auditing of the current commit against historical `train-rows/floor` has not been re-run.
+  - `default`: High-performance strict KL0 (`fast_mhc=True`, `fast_dsa=True`, `fast_moe_pad=True`, `triton_det_logprob=True`, `piecewise_graph_decode=True`, `moe_mask_dummy=True`, `rollout_backend="piecewise_graph"`, `moe_dispatcher="deepep"`, `moe_expert_gemm="deepgemm"` with TE backward).
+  - `compat`: Compatibility operator stack (`mhc_tiles`, `sparse_order`, `fixed_moe`, chunked `LP_CHUNK=1` logprob, sequential `CompactDSA` + `KdaRollout`, `moe_dispatcher="alltoall"`, `moe_expert_gemm="te"`). The training-only `native_train` baseline also defaults to `alltoall` + `te` and rejects `moe_expert_gemm="deepgemm"`.
 
 ## Root Causes Solved
 
@@ -114,12 +114,13 @@ Key structural invariants:
    - `fast_mhc.py` fuses the 20-iteration Sinkhorn loop and 4-stream combine/mix into single Triton launches (6.5× faster) with exact row independence across train and eval.
    - `dynamic_rows.py` is retained as an alternative that pads only during decode when total response budget is known.
 
-5. **MoE Expert Row Alignment & Optional MoE Backends (`determinism/fixed_moe.py`, `determinism/fast_moe_pad.py`, `determinism/moe_backends.py`, `kernels/deepgemm_moe.py`)**
+5. **MoE Expert Row Alignment, Default MoE Backends, and DeepGEMM JIT Cache (`determinism/fixed_moe.py`, `determinism/fast_moe_pad.py`, `determinism/moe_backends.py`, `kernels/deepgemm_moe.py`, `config.py`)**
    - Native unpadded `TEGroupedMLP` causes logprob mismatches during rollout.
    - Rollout uses `MOE_PAD=active` (skip empty experts, round non-empty up to 128-multiples); training uses `TRAIN_PAD=floor` (non-empty `>=256`, 128-multiple, avoiding FC2 `dgrad` mismatch at 128-row groups on H200).
    - `fast_moe_pad.py` eliminates autograd and `sizes.tolist()` D2H sync overhead on the eval decode path while preserving `ROW_STATS` telemetry when enabled.
-   - `moe_backends.py` enforces pre-construction dispatcher verification (`verify_moe_dispatcher`, supporting `MOE_DISPATCHER=alltoall` default and `MOE_DISPATCHER=deepep` MCore flex regular `_DeepepManager` with fail-closed checks against fake activation or mismatched built models) and provides reversible runtime telemetry (`MoEBackendObserver`). `batched_cache_v2.py` preserves and slices optional `padding_mask` across sequence/batch-first layouts for `MoEFlexTokenDispatcher`.
-   - `deepgemm_moe.py` (`MOE_EXPERT_GEMM=deepgemm`, default `te`) installs a scoped, ref-counted, rollback-safe forward adapter on the target model's `TEGroupedMLP.{linear_fc1,linear_fc2}` using `deep_gemm.m_grouped_bf16_gemm_nt_contiguous` (backward always remains on native TE), zero-copy forward/reverse-contiguous weight views (live optimizer updates visible; fresh uncached copy when non-contiguous), and per-`(device, stream)` event-guarded ID staging rings (`ExpertIdBuilder`).
+   - `moe_backends.py` enforces pre-construction dispatcher verification (`verify_moe_dispatcher`, defaulting to `MOE_DISPATCHER=deepep` MCore flex regular `_DeepepManager` for `default` and `MOE_DISPATCHER=alltoall` for `compat`/`native_train`, failing closed with actionable compatibility hints on missing `deep_ep` or mismatched built models) and provides reversible runtime telemetry (`MoEBackendObserver`). `batched_cache_v2.py` preserves and slices optional `padding_mask` across sequence/batch-first layouts for `MoEFlexTokenDispatcher`.
+   - `deepgemm_moe.py` (`MOE_EXPERT_GEMM=deepgemm` by default for `default` preset; `te` for `compat` and `native_train`) checks SM90+ support and installs a scoped, ref-counted, rollback-safe forward adapter on the target model's `TEGroupedMLP.{linear_fc1,linear_fc2}` using `deep_gemm.m_grouped_bf16_gemm_nt_contiguous` (backward always remains on native TE), zero-copy forward/reverse-contiguous weight views (live optimizer updates visible; fresh uncached copy when non-contiguous), and per-`(device, stream)` event-guarded ID staging rings (`ExpertIdBuilder`).
+   - `configure_deepgemm_jit_cache()` (`config.py`) manages DeepGEMM's `DG_JIT_CACHE_DIR` before first JIT compilation, defaulting to reusable per-user caching (`MEGATRON_KL0_DEEPGEMM_CACHE_MODE=reuse`) with explicit `DG_JIT_CACHE_DIR` override and fail-closed `isolated` mode for cold-start measurements.
 
 6. **Logprob & Output-Layer Training Acceleration (`training/resp_logprob.py`, `training/sparse_output.py`, `kernels/det_logprob.py`)**
    - **Response log probabilities (`resp_logprob.py`)**: Slices logits to response rows only and skips redundant TP=1 `_maybe_all_reduce`, cutting 2K+16 training latency from 2,472.4 ms to 450.1 ms.

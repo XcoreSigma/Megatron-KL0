@@ -25,12 +25,14 @@ from __future__ import annotations
 from collections import Counter, OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 import threading
 from typing import Any, Callable, Sequence
 import weakref
 
 import torch
 
+from megatron_kl0.config import configure_deepgemm_jit_cache
 from megatron_kl0.integrations.megatron import get_te_grouped_mlp_cls
 
 _ACTIVE_SCOPE: ContextVar[tuple["DeepGemmExpertController", str] | None] = ContextVar(
@@ -51,12 +53,35 @@ def _get_grouped_linear_module():
     return gl
 
 
+def _check_deep_gemm_gpu_support() -> None:
+    if not torch.cuda.is_available():
+        return
+    major, minor = torch.cuda.get_device_capability()
+    if major < 9:
+        raise RuntimeError(
+            f"MOE_EXPERT_GEMM=deepgemm requires Hopper or newer GPU architecture (sm_90+), "
+            f"got sm_{major}{minor}. Switch to Transformer Engine grouped GEMM with "
+            "MOE_EXPERT_GEMM=te (or KL0_PRESET=compat)."
+        )
+
+
 def _get_deep_gemm_fn():
-    import deep_gemm
+    _check_deep_gemm_gpu_support()
+    try:
+        import deep_gemm
+    except Exception as exc:
+        raise RuntimeError(
+            "MOE_EXPERT_GEMM=deepgemm requires the deep_gemm package to be installed and importable "
+            "in every worker. Install deep_gemm, or switch to Transformer Engine grouped GEMM with "
+            "MOE_EXPERT_GEMM=te (or KL0_PRESET=compat)."
+        ) from exc
 
     fn = getattr(deep_gemm, "m_grouped_bf16_gemm_nt_contiguous", None)
     if not callable(fn):
-        raise RuntimeError("deep_gemm.m_grouped_bf16_gemm_nt_contiguous is unavailable")
+        raise RuntimeError(
+            "MOE_EXPERT_GEMM=deepgemm requires deep_gemm.m_grouped_bf16_gemm_nt_contiguous. "
+            "Install a compatible deep_gemm build, or switch to MOE_EXPERT_GEMM=te (or KL0_PRESET=compat)."
+        )
     return fn
 
 
@@ -370,9 +395,23 @@ class DeepGemmExpertController:
         gemm_fn: Callable[..., Any] | None = None,
         te_grouped_mlp_cls: type | None = None,
         ring_size: int = 16,
+        jit_cache_dir: str | Path | None = None,
+        jit_cache_mode: str | None = None,
+        jit_isolated_root: str | Path | None = None,
+        configure_jit_cache: bool | None = None,
     ) -> None:
         self.model = model
         self._gl = grouped_linear_module if grouped_linear_module is not None else _get_grouped_linear_module()
+        should_configure_cache = (gemm_fn is None) if configure_jit_cache is None else bool(configure_jit_cache)
+        self._jit_cache_info: dict[str, Any] | None = (
+            configure_deepgemm_jit_cache(
+                cache_dir=jit_cache_dir,
+                cache_mode=jit_cache_mode,
+                isolated_root=jit_isolated_root,
+            )
+            if should_configure_cache
+            else None
+        )
         self._gemm_fn = gemm_fn if gemm_fn is not None else _get_deep_gemm_fn()
         self._te_grouped_mlp_cls = te_grouped_mlp_cls if te_grouped_mlp_cls is not None else get_te_grouped_mlp_cls()
         self._id_builder = ExpertIdBuilder(ring_size=ring_size)
@@ -382,6 +421,10 @@ class DeepGemmExpertController:
         self._num_layers = 0
         self._installed = False
         self._uninstalled = False
+
+    @property
+    def jit_cache_info(self) -> dict[str, Any] | None:
+        return dict(self._jit_cache_info) if self._jit_cache_info is not None else None
 
     @property
     def num_layers(self) -> int:
@@ -407,18 +450,21 @@ class DeepGemmExpertController:
         mlps = [m for m in self.model.modules() if isinstance(m, self._te_grouped_mlp_cls)]
         if not mlps:
             raise RuntimeError(
-                f"MOE_EXPERT_GEMM=deepgemm requires at least one {self._te_grouped_mlp_cls.__name__} module, found 0"
+                f"MOE_EXPERT_GEMM=deepgemm requires at least one {self._te_grouped_mlp_cls.__name__} module, found 0. "
+                "Switch to MOE_EXPERT_GEMM=te (or KL0_PRESET=compat) if this model has no TEGroupedMLP MoE layers."
             )
         for idx, mlp in enumerate(mlps):
             if getattr(mlp, "_with_fused_impl", False):
                 raise RuntimeError(
                     f"TEGroupedMLP[{idx}] uses fused TE implementation (_with_fused_impl=True), "
-                    "which is incompatible with DeepGEMM forward interception"
+                    "which is incompatible with DeepGEMM forward interception. "
+                    "Switch to MOE_EXPERT_GEMM=te (or KL0_PRESET=compat)."
                 )
             if getattr(mlp, "_use_grouped_tensor", False):
                 raise RuntimeError(
                     f"TEGroupedMLP[{idx}] uses grouped tensor path (_use_grouped_tensor=True), "
-                    "which is incompatible with DeepGEMM forward interception"
+                    "which is incompatible with DeepGEMM forward interception. "
+                    "Switch to MOE_EXPERT_GEMM=te (or KL0_PRESET=compat)."
                 )
             for attr in ("linear_fc1", "linear_fc2"):
                 lin = getattr(mlp, attr, None)
@@ -426,7 +472,8 @@ class DeepGemmExpertController:
                     raise RuntimeError(f"TEGroupedMLP[{idx}] is missing callable {attr}.forward")
                 if getattr(lin, "fp8", False):
                     raise RuntimeError(
-                        f"TEGroupedMLP[{idx}].{attr} has FP8 enabled; DeepGEMM adapter supports BF16 only"
+                        f"TEGroupedMLP[{idx}].{attr} has FP8 enabled; DeepGEMM adapter supports BF16 only. "
+                        "Switch to MOE_EXPERT_GEMM=te (or KL0_PRESET=compat)."
                     )
         return mlps
 
@@ -577,6 +624,10 @@ def install_deepgemm_experts(
     gemm_fn: Callable[..., Any] | None = None,
     te_grouped_mlp_cls: type | None = None,
     ring_size: int = 16,
+    jit_cache_dir: str | Path | None = None,
+    jit_cache_mode: str | None = None,
+    jit_isolated_root: str | Path | None = None,
+    configure_jit_cache: bool | None = None,
 ) -> DeepGemmExpertController:
     """Install scoped DeepGEMM BF16 contiguous expert forward on ``model``."""
     return DeepGemmExpertController(
@@ -585,6 +636,10 @@ def install_deepgemm_experts(
         gemm_fn=gemm_fn,
         te_grouped_mlp_cls=te_grouped_mlp_cls,
         ring_size=ring_size,
+        jit_cache_dir=jit_cache_dir,
+        jit_cache_mode=jit_cache_mode,
+        jit_isolated_root=jit_isolated_root,
+        configure_jit_cache=configure_jit_cache,
     ).install()
 
 

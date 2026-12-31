@@ -38,10 +38,15 @@ def _check_deep_ep_importable() -> Any:
         mod = importlib.import_module("deep_ep")
     except Exception as exc:
         raise RuntimeError(
-            "MOE_DISPATCHER=deepep requires the deep_ep package to be importable"
+            "MOE_DISPATCHER=deepep requires the deep_ep package to be installed and importable in every worker. "
+            "Install deep_ep, or switch to the compatible All-to-All dispatcher with MOE_DISPATCHER=alltoall "
+            "(or KL0_PRESET=compat)."
         ) from exc
     if not hasattr(mod, "Buffer"):
-        raise RuntimeError("MOE_DISPATCHER=deepep requires deep_ep.Buffer to be available")
+        raise RuntimeError(
+            "MOE_DISPATCHER=deepep requires deep_ep.Buffer to be available. "
+            "Install a compatible deep_ep build, or switch to MOE_DISPATCHER=alltoall (or KL0_PRESET=compat)."
+        )
     return mod
 
 
@@ -85,16 +90,19 @@ def verify_moe_dispatcher(
             if args_type is None or str(args_type).strip().lower() != "flex":
                 raise RuntimeError(
                     f"MOE_DISPATCHER=deepep requires pre-construction Megatron args "
-                    f"moe_token_dispatcher_type='flex', got {args_type!r}. Rebuild model with: {hint}"
+                    f"moe_token_dispatcher_type='flex', got {args_type!r}. "
+                    f"Rebuild model with: {hint} — or switch to MOE_DISPATCHER=alltoall (or KL0_PRESET=compat)."
                 )
             if args_backend is not None and str(args_backend).strip().lower() != "deepep":
                 raise RuntimeError(
                     f"MOE_DISPATCHER=deepep requires moe_flex_dispatcher_backend='deepep', "
-                    f"got {args_backend!r} (refusing fake activation). Rebuild model with: {hint}"
+                    f"got {args_backend!r} (refusing fake activation). "
+                    f"Rebuild model with: {hint} — or switch to MOE_DISPATCHER=alltoall (or KL0_PRESET=compat)."
                 )
             if args_enable_deepep is False:
                 raise RuntimeError(
-                    f"MOE_DISPATCHER=deepep requires moe_enable_deepep=True, got False. Rebuild model with: {hint}"
+                    f"MOE_DISPATCHER=deepep requires moe_enable_deepep=True, got False. "
+                    f"Rebuild model with: {hint} — or switch to MOE_DISPATCHER=alltoall (or KL0_PRESET=compat)."
                 )
 
     moe_layers = _iter_moe_layers(model)
@@ -102,7 +110,8 @@ def verify_moe_dispatcher(
         if expected == "deepep":
             raise RuntimeError(
                 f"MOE_DISPATCHER=deepep requires at least one Megatron MoE layer with token_dispatcher, "
-                f"found 0 (refusing fake activation). Ensure model was built with: {hint}"
+                f"found 0 (refusing fake activation). Ensure model was built with: {hint} "
+                "— or switch to MOE_DISPATCHER=alltoall (or KL0_PRESET=compat) for dense-only models."
             )
         return {
             "dispatcher": expected,
@@ -157,13 +166,15 @@ def verify_moe_dispatcher(
                 raise RuntimeError(
                     f"MOE_DISPATCHER=deepep mismatch at MoE layer {idx}: "
                     f"found token_dispatcher={td_cls} instead of MoEFlexTokenDispatcher. "
-                    f"Megatron dispatcher is a pre-model-construction arg; rebuild with: {hint}"
+                    f"Megatron dispatcher is a pre-model-construction arg; rebuild with: {hint} "
+                    "— or switch to MOE_DISPATCHER=alltoall (or KL0_PRESET=compat)."
                 )
             if cm is None or cm_cls != "_DeepepManager":
                 raise RuntimeError(
                     f"MOE_DISPATCHER=deepep mismatch at MoE layer {idx}: "
                     f"expected _comm_manager=_DeepepManager (MCore regular DeepEP flex backend), "
-                    f"got {cm_cls!r}. Rebuild with: {hint}"
+                    f"got {cm_cls!r}. Rebuild with: {hint} "
+                    "— or switch to MOE_DISPATCHER=alltoall (or KL0_PRESET=compat)."
                 )
             if td_cfg is not None:
                 cfg_type = getattr(td_cfg, "moe_token_dispatcher_type", None)
@@ -382,7 +393,7 @@ class MoEBackendObserver:
                     merged[k] = max(merged.get(k, 0), v)
                 else:
                     merged[k] = merged.get(k, 0) + v
-        return {
+        snap = {
             "rank": self._rank if self._rank is not None else _resolve_rank(),
             "moe_dispatcher": self.cfg.moe_dispatcher,
             "moe_expert_gemm": self.cfg.moe_expert_gemm,
@@ -390,6 +401,9 @@ class MoEBackendObserver:
             "moe_layers": len(self._moe_layers),
             "counts": dict(sorted(merged.items())),
         }
+        if ctrl is not None and getattr(ctrl, "jit_cache_info", None) is not None:
+            snap["deepgemm_jit_cache"] = dict(ctrl.jit_cache_info)
+        return snap
 
     def reset(self) -> None:
         self._counts.clear()

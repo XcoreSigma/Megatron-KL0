@@ -96,6 +96,8 @@ def _minimal_dsa_cfg(dsa_backward: str) -> KL0Config:
         fast_moe_pad=False,
         piecewise_graph_decode=False,
         moe_mask_dummy=False,
+        moe_dispatcher="alltoall",
+        moe_expert_gemm="te",
     )
 
 
@@ -327,6 +329,8 @@ class TestE2EAndRuntimeHelpers(unittest.TestCase):
                 "#!/bin/bash\n"
                 "echo ROLLOUT_BACKEND=${ROLLOUT_BACKEND-<UNSET>}\n"
                 "echo KL0_PRESET=${KL0_PRESET-<UNSET>}\n"
+                "echo MOE_DISPATCHER=${MOE_DISPATCHER-<UNSET>}\n"
+                "echo MOE_EXPERT_GEMM=${MOE_EXPERT_GEMM-<UNSET>}\n"
                 "echo DET_MODE=${DET_MODE-<UNSET>}\n"
                 "echo LP_CHUNK=${LP_CHUNK-<UNSET>}\n"
                 "echo NVTE=${NVTE_ALLOW_NONDETERMINISTIC_ALGO-<UNSET>}\n"
@@ -353,27 +357,42 @@ class TestE2EAndRuntimeHelpers(unittest.TestCase):
                         parsed[k] = v
                 return parsed
 
-            # 1. compat preset without ROLLOUT_BACKEND -> leaves ROLLOUT_BACKEND unset, DET_MODE=1, LP_CHUNK=1
+            # 0. Default preset -> deepep + deepgemm
+            res_default = _run("default", {})
+            self.assertEqual(res_default["KL0_PRESET"], "default")
+            self.assertEqual(res_default["MOE_DISPATCHER"], "deepep")
+            self.assertEqual(res_default["MOE_EXPERT_GEMM"], "deepgemm")
+            self.assertIn("--moe-token-dispatcher-type flex --moe-enable-deepep --moe-flex-dispatcher-backend deepep", res_default["ARGS"])
+
+            # 1. compat preset without ROLLOUT_BACKEND -> leaves ROLLOUT_BACKEND unset, alltoall + te, DET_MODE=1, LP_CHUNK=1
             res_compat = _run("compat", {"KL0_PRESET": "compat"})
             self.assertEqual(res_compat["ROLLOUT_BACKEND"], "<UNSET>")
             self.assertEqual(res_compat["KL0_PRESET"], "compat")
+            self.assertEqual(res_compat["MOE_DISPATCHER"], "alltoall")
+            self.assertEqual(res_compat["MOE_EXPERT_GEMM"], "te")
             self.assertEqual(res_compat["DET_MODE"], "1")
             self.assertEqual(res_compat["LP_CHUNK"], "1")
             self.assertEqual(res_compat["NVTE"], "0")
+            self.assertIn("--moe-token-dispatcher-type alltoall", res_compat["ARGS"])
             self.assertIn("--deterministic-mode", res_compat["ARGS"])
 
-            # 2. PIECEWISE_GRAPH=0 without ROLLOUT_BACKEND -> leaves ROLLOUT_BACKEND unset
+            # 2. PIECEWISE_GRAPH=0 without ROLLOUT_BACKEND -> leaves ROLLOUT_BACKEND unset, keeps default deepep + deepgemm
             res_eager = _run("eager", {"PIECEWISE_GRAPH": "0"})
             self.assertEqual(res_eager["ROLLOUT_BACKEND"], "<UNSET>")
+            self.assertEqual(res_eager["MOE_DISPATCHER"], "deepep")
+            self.assertEqual(res_eager["MOE_EXPERT_GEMM"], "deepgemm")
             self.assertEqual(res_eager["DET_MODE"], "1")
             self.assertEqual(res_eager["LP_CHUNK"], "1")
 
-            # 3. native_train -> defaults DET_MODE=0, LP_CHUNK=256, NVTE=1, omits --deterministic-mode
+            # 3. native_train -> defaults alltoall + te, DET_MODE=0, LP_CHUNK=256, NVTE=1, omits --deterministic-mode
             res_native = _run("native", {"ROLLOUT_BACKEND": "native_train"})
             self.assertEqual(res_native["ROLLOUT_BACKEND"], "native_train")
+            self.assertEqual(res_native["MOE_DISPATCHER"], "alltoall")
+            self.assertEqual(res_native["MOE_EXPERT_GEMM"], "te")
             self.assertEqual(res_native["DET_MODE"], "0")
             self.assertEqual(res_native["LP_CHUNK"], "256")
             self.assertEqual(res_native["NVTE"], "1")
+            self.assertIn("--moe-token-dispatcher-type alltoall", res_native["ARGS"])
             self.assertNotIn("--deterministic-mode", res_native["ARGS"])
 
     def test_model_args_glm53_arbitrary_layers(self):
@@ -535,6 +554,8 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
             fast_moe_pad=False,
             piecewise_graph_decode=False,
             moe_mask_dummy=False,
+            moe_dispatcher="alltoall",
+            moe_expert_gemm="te",
         )
 
         with tempfile.TemporaryDirectory() as td:
@@ -599,6 +620,8 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
             piecewise_graph_decode=False,
             moe_mask_dummy=False,
             triton_pin_mode="pair",
+            moe_dispatcher="alltoall",
+            moe_expert_gemm="te",
         )
 
         with tempfile.TemporaryDirectory() as td:
@@ -646,20 +669,52 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
             def _orig_gating(self, x):
                 return x
 
-        class _FakeModel:
+        class _DeepepManager:
+            pass
+
+        class _FakeFlexDispatcher:
             def __init__(self):
+                self.config = types.SimpleNamespace(
+                    moe_token_dispatcher_type="flex",
+                    moe_enable_deepep=True,
+                    moe_flex_dispatcher_backend="deepep",
+                )
+                self._comm_manager = _DeepepManager()
+
+        _FakeFlexDispatcher.__name__ = "MoEFlexTokenDispatcher"
+
+        class _FakeAlltoAllDispatcher:
+            def __init__(self):
+                self.config = types.SimpleNamespace(
+                    moe_token_dispatcher_type="alltoall",
+                    moe_enable_deepep=False,
+                )
+
+        _FakeAlltoAllDispatcher.__name__ = "MoEAlltoAllTokenDispatcher"
+
+        class _FakeMoELayer:
+            def __init__(self, dispatcher):
+                self.token_dispatcher = dispatcher
+
+        class _FakeModel:
+            def __init__(self, *, dispatcher=None):
                 self.attn_proj = _FakeLinear()
                 self.mlp = _FakeMLP()
                 self.output_layer = _FakeOutputLayer()
                 self.router = _FakeRouter()
+                self.moe_layer = _FakeMoELayer(dispatcher or _FakeFlexDispatcher())
 
             def named_modules(self):
                 return [
                     ("decoder.layers.0.self_attention.q_proj", self.attn_proj),
                     ("decoder.layers.0.mlp", self.mlp),
+                    ("decoder.layers.1.mlp", self.moe_layer),
                     ("decoder.layers.1.mlp.router", self.router),
                     ("language_model.output_layer", self.output_layer),
                 ]
+
+            def modules(self):
+                return [m for _, m in self.named_modules()]
 
         fake_nn = types.SimpleNamespace(
             Linear=_FakeLinear,
@@ -860,8 +915,38 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
 
         fla_at_mod.install = _install_fla_at
 
+        deep_ep_mod = types.ModuleType("deep_ep")
+
+        class _FakeEPBuffer:
+            def dispatch(self, *a, **kw):
+                return a
+
+            def combine(self, *a, **kw):
+                return a
+
+        deep_ep_mod.Buffer = _FakeEPBuffer
+
+        dg_state = {"installed": False}
+        deepgemm_moe_mod = types.ModuleType("megatron_kl0.kernels.deepgemm_moe")
+
+        def _fake_install_deepgemm(target_model, *, jit_isolated_root=None):
+            dg_state["installed"] = True
+
+            class _FakeDGCtrl:
+                num_layers = 1
+                jit_cache_info = {"dir": str(jit_isolated_root or "/tmp"), "mode": "reuse", "isolated": False}
+
+                def uninstall(self_ctrl):
+                    dg_state["installed"] = False
+
+            return _FakeDGCtrl()
+
+        deepgemm_moe_mod.install_deepgemm_experts = _fake_install_deepgemm
+
         mods.update(
             {
+                "deep_ep": deep_ep_mod,
+                "megatron_kl0.kernels.deepgemm_moe": deepgemm_moe_mod,
                 "megatron_kl0.kernels.persistent_dsa": persistent_mod,
                 "megatron_kl0.kernels.causal_kda": causal_kda_mod,
                 "megatron_kl0.kernels.fast_dsa": fast_dsa_mod,
@@ -877,6 +962,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
         )
 
         model = _FakeModel()
+        compat_model = _FakeModel(dispatcher=_FakeAlltoAllDispatcher())
         other_model = _FakeModel()
         orig_attn_fwd = model.attn_proj.forward
         orig_mlp_fwd = model.mlp.forward
@@ -893,6 +979,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                 import megatron_kl0.training as train_pkg
 
                 stack.enter_context(patch.object(kernels_pkg, "persistent_dsa", persistent_mod, create=True))
+                stack.enter_context(patch.object(kernels_pkg, "deepgemm_moe", deepgemm_moe_mod, create=True))
                 stack.enter_context(patch.object(kernels_pkg, "causal_kda", causal_kda_mod, create=True))
                 stack.enter_context(patch.object(kernels_pkg, "fast_dsa", fast_dsa_mod, create=True))
                 stack.enter_context(patch.object(kernels_pkg, "sparse_order", sparse_order_mod, create=True))
@@ -941,11 +1028,18 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                         self.assertIs(_FakeTEGroupedMLP.forward, orig_moe_fwd)
                         self.assertIs(slime_model.get_batch, orig_get_batch)
                         self.assertFalse(resp_lp_state["installed"])
+                        self.assertFalse(dg_state["installed"])
 
-                    # 1. Install default -> populate graph cache -> uninstall
+                    # 1. Install default (deepep + deepgemm) -> populate graph cache -> uninstall
                     r_def_1 = install_kl0(model, KL0Config.preset("default"), kda_cache_dir=kda_dir)
                     self.assertEqual(r_def_1["tiled_mhc"], "triton_fast_mhc")
                     self.assertTrue(fla_at_state["installed"])
+                    self.assertTrue(dg_state["installed"])
+                    self.assertEqual(r_def_1["moe_dispatcher"], "deepep")
+                    self.assertEqual(r_def_1["moe_dispatcher_verified"]["dispatcher"], "deepep")
+                    self.assertEqual(r_def_1["moe_expert_gemm"], "deepgemm")
+                    self.assertEqual(r_def_1["moe_expert_gemm_backward"], "te")
+                    self.assertIn("deepgemm_jit_cache", r_def_1)
                     self.assertIn("fla_autotune", r_def_1)
                     self.assertEqual(r_def_1["stable_dsa_index"], "triton_fast_dsa")
                     self.assertTrue(r_def_1["moe_pad"]["fast_eval"])
@@ -963,12 +1057,15 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                     self.assertNotIn((id(model), 4, 128, 4096, True), graph_dec_mod._GRAPH_DECODER_CACHE)
                     self.assertIn((id(other_model), 4, 128, 4096, True), graph_dec_mod._GRAPH_DECODER_CACHE)
 
-                    # 2. Install compat in same process -> uninstall
-                    r_compat = install_kl0(model, KL0Config.preset("compat"), kda_cache_dir=kda_dir)
+                    # 2. Install compat (alltoall + te) in same process -> uninstall
+                    r_compat = install_kl0(compat_model, KL0Config.preset("compat"), kda_cache_dir=kda_dir)
                     self.assertEqual(r_compat["tiled_mhc"], "mhc_tiles")
                     self.assertEqual(r_compat["stable_dsa_index"], "sparse_order")
                     self.assertFalse(r_compat["moe_pad"]["fast_eval"])
                     self.assertFalse(resp_lp_state["triton"])
+                    self.assertFalse(dg_state["installed"])
+                    self.assertEqual(r_compat["moe_dispatcher"], "alltoall")
+                    self.assertEqual(r_compat["moe_expert_gemm"], "te")
                     self.assertEqual(idx_mod.get_active_tile(), 128)
                     r_compat.uninstall()
                     _assert_clean()
@@ -978,6 +1075,7 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                     self.assertEqual(r_def_2["tiled_mhc"], "triton_fast_mhc")
                     self.assertEqual(r_def_2["stable_dsa_index"], "triton_fast_dsa")
                     self.assertTrue(resp_lp_state["triton"])
+                    self.assertTrue(dg_state["installed"])
                     self.assertEqual(idx_mod.get_active_tile(), 128)
                     r_def_2.uninstall()
                     _assert_clean()
@@ -1102,6 +1200,8 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
             fast_moe_pad=False,
             piecewise_graph_decode=False,
             moe_mask_dummy=False,
+            moe_dispatcher="alltoall",
+            moe_expert_gemm="te",
         )
 
         saved_so = sys.modules.pop("megatron_kl0.training.sparse_output", None)

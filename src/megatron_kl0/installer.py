@@ -228,11 +228,17 @@ def install_kl0(
         if cfg.moe_expert_gemm == "deepgemm":
             from megatron_kl0.kernels.deepgemm_moe import install_deepgemm_experts
 
-            deepgemm_controller = install_deepgemm_experts(model)
+            isolated_root = Path(kda_cache_dir).parent if kda_cache_dir is not None else None
+            deepgemm_controller = install_deepgemm_experts(
+                model,
+                jit_isolated_root=isolated_root,
+            )
             registry.record_callback("deepgemm_moe", deepgemm_controller.uninstall)
             installed["moe_expert_gemm"] = "deepgemm"
             installed["moe_expert_gemm_backward"] = "te"
             installed["moe_expert_gemm_layers"] = deepgemm_controller.num_layers
+            if deepgemm_controller.jit_cache_info is not None:
+                installed["deepgemm_jit_cache"] = deepgemm_controller.jit_cache_info
         else:
             installed["moe_expert_gemm"] = "te"
             installed["moe_expert_gemm_backward"] = "te"

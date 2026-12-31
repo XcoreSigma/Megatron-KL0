@@ -2,9 +2,15 @@
 from __future__ import annotations
 
 from megatron_kl0.config import (
+    COMPAT_MOE_DISPATCHER,
+    COMPAT_MOE_EXPERT_GEMM,
+    DEFAULT_MOE_DISPATCHER,
+    DEFAULT_MOE_EXPERT_GEMM,
     KL0Config,
+    VALID_DEEPGEMM_CACHE_MODES,
     VALID_MOE_DISPATCHERS,
     VALID_MOE_EXPERT_GEMMS,
+    configure_deepgemm_jit_cache,
     megatron_dispatcher_args,
     parse_bool_env,
 )
@@ -21,15 +27,21 @@ from megatron_kl0.rollout.continuous import (
 __version__ = "0.2.0"
 
 __all__ = [
+    "COMPAT_MOE_DISPATCHER",
+    "COMPAT_MOE_EXPERT_GEMM",
+    "DEFAULT_MOE_DISPATCHER",
+    "DEFAULT_MOE_EXPERT_GEMM",
     "InstallReport",
     "KL0Config",
     "KL0Engine",
     "PatchRegistry",
     "RolloutRequest",
     "RuntimeContext",
+    "VALID_DEEPGEMM_CACHE_MODES",
     "VALID_MOE_DISPATCHERS",
     "VALID_MOE_EXPERT_GEMMS",
     "__version__",
+    "configure_deepgemm_jit_cache",
     "install_kl0",
     "make_request_seed",
     "megatron_dispatcher_args",

@@ -224,6 +224,8 @@ class TestFlaAutotuneCPU(unittest.TestCase):
             fast_moe_pad=False,
             piecewise_graph_decode=False,
             moe_mask_dummy=False,
+            moe_dispatcher="alltoall",
+            moe_expert_gemm="te",
         )
         with patch.dict(sys.modules, {"torch": fake_torch}), patch.object(
             KL0Config, "validate", return_value=cfg

@@ -154,40 +154,69 @@ ROLLOUT_BACKEND=native_train CASES=16:4,512:4,512:64 REPEATS=1 \
 bash scripts/run_e2e.sh
 ```
 
-### Optional MoE Dispatcher and Expert Forward Backends
+### MoE Dispatcher, Expert Forward Backends, and DeepGEMM JIT Cache
 
-The default is All-to-All dispatch with Transformer Engine (TE) grouped GEMM.
-The two switches work independently.
+The default high-performance homogeneous preset (`KL0_PRESET=default`) enables
+regular DeepEP dispatch/combine (`MOE_DISPATCHER=deepep`) and DeepGEMM BF16
+contiguous expert forward (`MOE_EXPERT_GEMM=deepgemm`, with backward remaining
+on Transformer Engine). The compatibility preset (`KL0_PRESET=compat`) and the
+`native_train` baseline default to `MOE_DISPATCHER=alltoall` and
+`MOE_EXPERT_GEMM=te`.
 
-- `MOE_DISPATCHER=deepep` selects regular DeepEP through Megatron's Flex dispatcher.
-  The launch scripts set the construction flags. For an existing training driver,
-  pass the flags from `megatron_dispatcher_args("deepep")` before building the
-  model. The installer checks the live dispatcher against the requested backend.
-- `MOE_EXPERT_GEMM=deepgemm` runs BF16 expert forward passes with DeepGEMM.
-  Keep both training and rollout padding aligned to 128 rows. Backward passes
-  still use TE. The `native_train` baseline requires `MOE_EXPERT_GEMM=te`.
+Both switches work independently and honor single-flag overrides:
 
-Install the corresponding GPU libraries in every worker environment. DeepGEMM
-can compile new kernels during a run as expert loads change. Reuse a writable
-`DG_JIT_CACHE_DIR` across compatible runs. Keep the same dispatcher when
-reproducing a sampling trajectory. Changing it can change sampled tokens even
-when training and rollout agree within each run.
+- `MOE_DISPATCHER=deepep` selects regular DeepEP through Megatron's Flex
+  dispatcher. The launch scripts pass the required pre-construction flags
+  automatically. For an existing training driver, pass
+  `megatron_dispatcher_args("deepep")` before constructing the model. The
+  installer checks the live dispatcher and fails closed if `deep_ep` is missing
+  or if the model was built with a different dispatcher. To switch to standard
+  all-to-all without silent fallback, set `MOE_DISPATCHER=alltoall` (or
+  `KL0_PRESET=compat`).
+- `MOE_EXPERT_GEMM=deepgemm` runs BF16 expert forward passes with DeepGEMM
+  contiguous grouped GEMM while keeping backward passes on TE. It requires SM90+
+  (Hopper/H200), `deep_gemm`, and 128-row-aligned training/rollout padding; the
+  `native_train` baseline requires `MOE_EXPERT_GEMM=te`. If `deep_gemm` or SM90+
+  hardware is unavailable, set `MOE_EXPERT_GEMM=te` (or `KL0_PRESET=compat`).
+- **DeepGEMM JIT cache management**: DeepGEMM compiles kernels lazily as expert
+  load shapes appear. By default (`MEGATRON_KL0_DEEPGEMM_CACHE_MODE=reuse`),
+  `configure_deepgemm_jit_cache()` respects a user-provided writable
+  `DG_JIT_CACHE_DIR` or prepares a reusable per-user cache under
+  `${XDG_CACHE_HOME:-~/.cache}/megatron-kl0/deepgemm_jit` so subsequent runs
+  reuse compiled CUBINs across processes. For clean cold-start audits or
+  benchmarks, set `MEGATRON_KL0_DEEPGEMM_CACHE_MODE=isolated` (and optionally an
+  empty `DG_JIT_CACHE_DIR`; non-empty directories are rejected in isolated mode).
+- **Reproducibility note**: Keep the same dispatcher when reproducing a previous
+  sampling trajectory. Switching between `alltoall` and `deepep` changes the
+  expert dispatch/combine reduction order and can produce a different sampled
+  token sequence while still maintaining 0 FP32 bit diffs between rollout and
+  training within each run.
 
 ```bash
-# Example: 8-layer EP8 with DeepEP flex regular dispatch/combine + DeepGEMM BF16 contiguous forward
+# Default 8-layer EP8 (automatically enables DeepEP flex regular + DeepGEMM BF16 forward)
 NUM_LAYERS=8 NPROC=8 EP_SIZE=8 GPUS=0,1,2,3,4,5,6,7 PORT=39741 \
-MOE_DISPATCHER=deepep MOE_EXPERT_GEMM=deepgemm \
 HF_CHECKPOINT=/path/to/GLM-5.3-Flash-8layers-bf16 \
 PROMPT_DATA=/path/to/prompts.jsonl \
-RUN_DIR=/local/e2e-deepep-deepgemm \
+RUN_DIR=/local/e2e-default-deepep-deepgemm \
+DG_JIT_CACHE_DIR=/local/shared-dg-jit-cache \
+MEM_FRACTION=0.85 RAW_PROMPTS=1 CASES=512:64 REPEATS=3 CHECK_KL0=1 CHECK_KL0_ALL_REPS=1 STRICT_KL0=1 \
+bash scripts/run_e2e.sh
+
+# Explicit fallback to All-to-All + TE grouped GEMM (e.g., without deep_ep/deep_gemm or to match legacy trajectories)
+NUM_LAYERS=8 NPROC=8 EP_SIZE=8 GPUS=0,1,2,3,4,5,6,7 PORT=39742 \
+MOE_DISPATCHER=alltoall MOE_EXPERT_GEMM=te \
+HF_CHECKPOINT=/path/to/GLM-5.3-Flash-8layers-bf16 \
+PROMPT_DATA=/path/to/prompts.jsonl \
+RUN_DIR=/local/e2e-a2a-te \
 MEM_FRACTION=0.85 RAW_PROMPTS=1 CASES=512:64 REPEATS=3 CHECK_KL0=1 CHECK_KL0_ALL_REPS=1 STRICT_KL0=1 \
 bash scripts/run_e2e.sh
 ```
 
 This example uses the original prompt lengths and checks every repetition,
-including graph capture. See `moe_backend_counts` in the summary for the
-observed calls. To inspect individual positions, set `SAVE_KL0_TENSORS=1`.
-These files include input and generated token IDs.
+including graph capture. See `moe_backend_counts` and `deepgemm_jit_cache` in
+the summary for observed calls and cache configuration. To inspect individual
+positions, set `SAVE_KL0_TENSORS=1`. These files include input and generated
+token IDs.
 
 ### Train and profile
 

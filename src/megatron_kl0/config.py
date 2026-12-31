@@ -3,6 +3,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+from pathlib import Path
+import tempfile
+from typing import Any
 
 
 def parse_bool_env(name: str, default: bool = False) -> bool:
@@ -25,6 +28,15 @@ ENGINE_MODE = "single"
 VALID_ROLLOUT_BACKENDS = ("seq", "batched_eager", "piecewise_graph", "native_train")
 VALID_MOE_DISPATCHERS = ("alltoall", "deepep")
 VALID_MOE_EXPERT_GEMMS = ("te", "deepgemm")
+VALID_DEEPGEMM_CACHE_MODES = ("reuse", "isolated")
+
+DEFAULT_MOE_DISPATCHER = "deepep"
+DEFAULT_MOE_EXPERT_GEMM = "deepgemm"
+COMPAT_MOE_DISPATCHER = "alltoall"
+COMPAT_MOE_EXPERT_GEMM = "te"
+
+DEEPGEMM_CACHE_DIR_ENV = "DG_JIT_CACHE_DIR"
+DEEPGEMM_CACHE_MODE_ENV = "MEGATRON_KL0_DEEPGEMM_CACHE_MODE"
 
 
 def normalize_rollout_backend(raw: str) -> str:
@@ -56,6 +68,106 @@ def megatron_dispatcher_args(moe_dispatcher: str) -> tuple[str, ...]:
             "deepep",
         )
     raise ValueError(f"Unsupported moe_dispatcher: {moe_dispatcher!r} (expected one of {VALID_MOE_DISPATCHERS})")
+
+
+def _ensure_writable_dir(path: Path, *, label: str) -> Path:
+    resolved = path.expanduser()
+    if resolved.exists() and not resolved.is_dir():
+        raise RuntimeError(
+            f"{label} points to a non-directory path: {resolved}. "
+            "Set DG_JIT_CACHE_DIR to a writable directory, set MEGATRON_KL0_DEEPGEMM_CACHE_MODE=isolated, "
+            "or switch to MOE_EXPERT_GEMM=te."
+        )
+    try:
+        resolved.mkdir(parents=True, exist_ok=True)
+        fd, probe = tempfile.mkstemp(prefix=".megatron_kl0_probe_", dir=str(resolved))
+        os.close(fd)
+        os.unlink(probe)
+    except OSError as exc:
+        raise RuntimeError(
+            f"{label} directory {resolved} is not writable ({exc}). "
+            "Set DG_JIT_CACHE_DIR to a writable directory, set MEGATRON_KL0_DEEPGEMM_CACHE_MODE=isolated, "
+            "or switch to MOE_EXPERT_GEMM=te."
+        ) from exc
+    return resolved
+
+
+def configure_deepgemm_jit_cache(
+    *,
+    cache_dir: str | Path | None = None,
+    cache_mode: str | None = None,
+    isolated_root: str | Path | None = None,
+    set_env: bool = True,
+) -> dict[str, Any]:
+    """Configure and validate a safe DeepGEMM JIT cache directory.
+
+    Precedence and isolation rules:
+    - ``MEGATRON_KL0_DEEPGEMM_CACHE_MODE`` (or ``cache_mode``) selects ``"reuse"`` (default)
+      or ``"isolated"`` (cold-start isolation).
+    - Explicit ``DG_JIT_CACHE_DIR`` (or ``cache_dir``) is always respected. In ``"isolated"``
+      mode, an explicit directory must not already contain compiled artifacts so cold-start
+      runs cannot silently reuse stale kernels.
+    - When ``DG_JIT_CACHE_DIR`` is unset:
+      - ``"reuse"`` uses a persistent user-scoped directory under
+        ``${XDG_CACHE_HOME:-~/.cache}/megatron-kl0/deepgemm_jit`` so separate processes on
+        compatible hardware reuse compiled cubins.
+      - ``"isolated"`` allocates a fresh private directory (under ``isolated_root`` or system
+        tempdir) with ``0700`` permissions.
+    """
+    raw_mode = cache_mode if cache_mode is not None else os.getenv(DEEPGEMM_CACHE_MODE_ENV, "reuse")
+    mode = raw_mode.strip().lower() or "reuse"
+    if mode not in VALID_DEEPGEMM_CACHE_MODES:
+        raise ValueError(
+            f"Unsupported {DEEPGEMM_CACHE_MODE_ENV}: {raw_mode!r} "
+            f"(expected one of {VALID_DEEPGEMM_CACHE_MODES})"
+        )
+
+    explicit_raw = (
+        str(cache_dir).strip()
+        if cache_dir is not None
+        else os.getenv(DEEPGEMM_CACHE_DIR_ENV, "").strip()
+    )
+
+    if explicit_raw:
+        target = _ensure_writable_dir(Path(explicit_raw), label=DEEPGEMM_CACHE_DIR_ENV)
+        if mode == "isolated":
+            existing_entries = [p for p in target.iterdir() if not p.name.startswith(".megatron_kl0_probe_")]
+            if existing_entries:
+                raise RuntimeError(
+                    f"{DEEPGEMM_CACHE_MODE_ENV}=isolated requires an empty {DEEPGEMM_CACHE_DIR_ENV} "
+                    f"for cold-start isolation, but {target} already contains {len(existing_entries)} entry(ies). "
+                    "Pass a fresh DG_JIT_CACHE_DIR, unset DG_JIT_CACHE_DIR, or use "
+                    f"{DEEPGEMM_CACHE_MODE_ENV}=reuse."
+                )
+        resolved_mode = "explicit_isolated" if mode == "isolated" else "explicit"
+        reusable = mode != "isolated"
+    elif mode == "isolated":
+        parent = None
+        if isolated_root is not None:
+            parent_path = _ensure_writable_dir(Path(isolated_root), label="DeepGEMM isolated cache root")
+            parent = str(parent_path)
+        target = Path(tempfile.mkdtemp(prefix="megatron-kl0-dg-jit-", dir=parent))
+        os.chmod(target, 0o700)
+        resolved_mode = "isolated"
+        reusable = False
+    else:
+        xdg = os.getenv("XDG_CACHE_HOME", "").strip()
+        base_cache = Path(xdg) if xdg else (Path.home() / ".cache")
+        target = _ensure_writable_dir(
+            base_cache / "megatron-kl0" / "deepgemm_jit",
+            label="Default DeepGEMM JIT cache",
+        )
+        resolved_mode = "default_reusable"
+        reusable = True
+
+    if set_env:
+        os.environ[DEEPGEMM_CACHE_DIR_ENV] = str(target)
+
+    return {
+        "path": str(target),
+        "mode": resolved_mode,
+        "reusable": reusable,
+    }
 
 
 @dataclass(frozen=True)
@@ -116,11 +228,11 @@ class KL0Config:
     # Appended after legacy fields to preserve positional-argument compatibility.
     pin_fla_autotune: bool = True
 
-    # Independently toggleable MoE token dispatcher ("alltoall" or "deepep") and
-    # expert forward GEMM backend ("te" or "deepgemm"; backward always stays on TE).
+    # Independently toggleable MoE token dispatcher ("deepep" default, or "alltoall") and
+    # expert forward GEMM backend ("deepgemm" default, or "te"; backward always stays on TE).
     # Appended after pin_fla_autotune to preserve positional-argument compatibility.
-    moe_dispatcher: str = "alltoall"
-    moe_expert_gemm: str = "te"
+    moe_dispatcher: str = DEFAULT_MOE_DISPATCHER
+    moe_expert_gemm: str = DEFAULT_MOE_EXPERT_GEMM
 
     def validate(self) -> "KL0Config":
         if self.dsa_backward not in ("persistent", "blocked", "atomic"):
@@ -143,18 +255,25 @@ class KL0Config:
             raise ValueError(f"cache_tile must be positive, got {self.cache_tile}")
         if self.moe_capacity_rows <= 0:
             raise ValueError(f"moe_capacity_rows must be positive, got {self.moe_capacity_rows}")
+        if self.rollout_backend == "native_train" and self.moe_expert_gemm != "te":
+            raise ValueError(
+                "rollout_backend='native_train' bypasses KL0 expert patches and requires "
+                "moe_expert_gemm='te' (set MOE_EXPERT_GEMM=te)"
+            )
         if self.moe_expert_gemm == "deepgemm":
             if self.train_moe_pad == "native" or self.rollout_moe_pad == "native":
                 raise ValueError(
                     "moe_expert_gemm='deepgemm' requires 128-row-aligned MoE padding "
-                    f"(train_moe_pad={self.train_moe_pad!r}, rollout_moe_pad={self.rollout_moe_pad!r} cannot be 'native')"
+                    f"(train_moe_pad={self.train_moe_pad!r}, rollout_moe_pad={self.rollout_moe_pad!r} "
+                    "cannot be 'native'; switch to MOE_EXPERT_GEMM=te or KL0_PRESET=compat if unpadded)"
                 )
             if (self.train_moe_pad in ("fixed", "cap512") or self.rollout_moe_pad in ("fixed", "cap512")) and (
                 self.moe_capacity_rows % 128 != 0
             ):
                 raise ValueError(
                     "moe_expert_gemm='deepgemm' with fixed/cap512 padding requires moe_capacity_rows "
-                    f"divisible by 128, got {self.moe_capacity_rows}"
+                    f"divisible by 128, got {self.moe_capacity_rows} "
+                    "(or switch to MOE_EXPERT_GEMM=te / KL0_PRESET=compat)"
                 )
         if self.mem_fraction is not None and not (0.0 < self.mem_fraction <= 1.0):
             raise ValueError(f"mem_fraction must be in (0, 1], got {self.mem_fraction}")
@@ -164,13 +283,12 @@ class KL0Config:
     def preset(cls, name: str) -> "KL0Config":
         """Build a named configuration preset.
 
-        - ``"default"``: Fastest strict KL0 configuration (Triton mHC/DSA/logprob,
-          fast MoE eval padding, piecewise CUDA-graph batched decode).
-        - ``"compat"``: Designed to match the historical ``train-rows/floor`` operator
-          stack (PyTorch mHC tiles, ``sparse_order``, ``fixed_moe``, chunked logprob,
-          sequential dual-cache rollout). Verified on same-run sampler/trainer KL0;
-          step-by-step grad/param/Adam cross-auditing of the current commit against
-          historical ``train-rows/floor`` has not been re-run.
+        - ``"default"``: High-performance strict KL0 configuration (regular DeepEP flex
+          dispatcher, DeepGEMM BF16 contiguous expert forward with TE backward, Triton
+          mHC/DSA/logprob, fast MoE eval padding, piecewise CUDA-graph batched decode).
+        - ``"compat"``: Compatibility preset using Megatron All-to-All dispatch and TE
+          grouped GEMM alongside PyTorch mHC tiles, ``sparse_order``, ``fixed_moe``,
+          chunked logprob, and sequential dual-cache rollout.
         """
         key = name.strip().lower()
         if key == "default":
@@ -184,6 +302,8 @@ class KL0Config:
                 piecewise_graph_decode=False,
                 moe_mask_dummy=False,
                 rollout_backend="seq",
+                moe_dispatcher=COMPAT_MOE_DISPATCHER,
+                moe_expert_gemm=COMPAT_MOE_EXPERT_GEMM,
             ).validate()
         raise ValueError(f"Unsupported KL0 preset: {name!r} (expected 'default' or 'compat')")
 
@@ -200,10 +320,13 @@ class KL0Config:
         rollout_backend = normalize_rollout_backend(raw_backend) if raw_backend else default_backend
         raw_mem = os.getenv("MEM_FRACTION", "").strip()
         mem_fraction = float(raw_mem) if raw_mem else base.mem_fraction
+
+        default_dispatcher = COMPAT_MOE_DISPATCHER if rollout_backend == "native_train" else base.moe_dispatcher
+        default_expert_gemm = COMPAT_MOE_EXPERT_GEMM if rollout_backend == "native_train" else base.moe_expert_gemm
         raw_dispatcher = os.getenv("MOE_DISPATCHER", "").strip()
-        moe_dispatcher = normalize_moe_dispatcher(raw_dispatcher) if raw_dispatcher else base.moe_dispatcher
+        moe_dispatcher = normalize_moe_dispatcher(raw_dispatcher) if raw_dispatcher else default_dispatcher
         raw_expert_gemm = os.getenv("MOE_EXPERT_GEMM", "").strip()
-        moe_expert_gemm = normalize_moe_expert_gemm(raw_expert_gemm) if raw_expert_gemm else base.moe_expert_gemm
+        moe_expert_gemm = normalize_moe_expert_gemm(raw_expert_gemm) if raw_expert_gemm else default_expert_gemm
         return cls(
             dsa_backward=os.getenv("DSA_BACKEND", base.dsa_backward),
             persistent_ctas=int(os.getenv("PERSISTENT_CTAS", str(base.persistent_ctas))),
