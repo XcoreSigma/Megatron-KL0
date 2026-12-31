@@ -28,7 +28,6 @@ from torch.nn import functional as F
 
 from megatron_kl0.config import parse_bool_env
 from megatron_kl0.integrations import glm5
-from megatron_kl0.kernels.fast_dsa import select_indices_from_scores, triton_indexer_scores
 from megatron_kl0.rollout.cache import dsa_cache
 from megatron_kl0.rollout.cache.kda_cache import BLOCK, core as kda_core, finish as kda_finish
 
@@ -459,6 +458,8 @@ class BatchedDsaLayerV2:
     def forward(self, hidden_states, packed_seq_params=None, **kw):
         assert not self.layer.training and not torch.is_grad_enabled()
         x = hidden_states.squeeze(1)
+        from megatron_kl0.kernels.fast_dsa import select_indices_from_scores, triton_indexer_scores
+
         idx = self.layer.indexer
         pool_size = idx.pool_size
         topk = idx.topk
@@ -702,17 +703,19 @@ class BatchedDualRolloutV2:
                 hidden_states,
                 routing_map,
                 probs,
-                padding_mask=_PADDING_MASK_MISSING,
+                *args,
                 _orig=orig_dp,
                 _self=self,
                 _B=B,
                 **kwargs,
             ):
-                has_pm_pos = padding_mask is not _PADDING_MASK_MISSING
+                if len(args) > 1:
+                    raise TypeError("dispatch_preprocess() accepts at most four positional arguments")
+                has_pm_pos = bool(args)
                 has_pm_kw = "padding_mask" in kwargs
                 if has_pm_pos and has_pm_kw:
                     raise TypeError("dispatch_preprocess() got multiple values for argument 'padding_mask'")
-                pm = padding_mask if has_pm_pos else kwargs.get("padding_mask", _PADDING_MASK_MISSING)
+                pm = args[0] if has_pm_pos else kwargs.get("padding_mask", _PADDING_MASK_MISSING)
 
                 def _forward(hs, rm, pr, pm_val):
                     if has_pm_pos:

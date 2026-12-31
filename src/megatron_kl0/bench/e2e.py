@@ -117,6 +117,8 @@ def resolve_backend(cfg: KL0Config) -> str:
     backend = normalize_rollout_backend(raw)
     if backend not in VALID_E2E_BACKENDS:
         raise ValueError(f"Unsupported E2E backend {raw!r}; expected one of {VALID_E2E_BACKENDS}")
+    if backend == "native_train" and cfg.moe_expert_gemm != "te":
+        raise ValueError("native_train bypasses KL0 expert patches and requires MOE_EXPERT_GEMM=te")
     if backend == "piecewise_graph" and not (cfg.fast_mhc and cfg.fast_dsa):
         raise ValueError("rollout_backend='piecewise_graph' requires fast_mhc=True and fast_dsa=True")
     return backend

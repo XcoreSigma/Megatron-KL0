@@ -334,10 +334,12 @@ class ExpertIdBuilder:
             cview.copy_(torch.tensor(blk_list, dtype=torch.int32))
             gview = slot.gpu_buf[:nblk]
             gview.copy_(cview, non_blocking=True)
-            ids = gview.repeat_interleave(128)
-            slot.ready_event.record(stream)
-            slot.in_use = True
-            return ids
+            try:
+                return gview.repeat_interleave(128)
+            finally:
+                # Even a failed output allocation can leave the H2D copy in flight.
+                slot.ready_event.record(stream)
+                slot.in_use = True
 
     def clear(self) -> None:
         """Synchronize all in-flight staging slots and release pinned/GPU buffers."""

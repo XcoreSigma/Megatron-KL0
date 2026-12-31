@@ -156,10 +156,22 @@ bash scripts/run_e2e.sh
 
 ### Optional MoE Dispatcher and Expert Forward Backends
 
-By default, Megatron-KL0 keeps Megatron's native All-to-All token dispatcher (`MOE_DISPATCHER=alltoall`) and Transformer Engine grouped GEMM (`MOE_EXPERT_GEMM=te`). Both switches are independently toggleable via environment variables or `KL0Config(moe_dispatcher=..., moe_expert_gemm=...)`:
+The default is All-to-All dispatch with Transformer Engine (TE) grouped GEMM.
+The two switches work independently.
 
-- `MOE_DISPATCHER=alltoall | deepep`: Selects Megatron's pre-construction dispatcher flags (`alltoall` vs. MCore flex regular DeepEP `--moe-token-dispatcher-type flex --moe-enable-deepep --moe-flex-dispatcher-backend deepep`; helper `megatron_dispatcher_args(...)`). Because Megatron creates the token dispatcher at model build time, `install_kl0` / `KL0Engine.open()` strictly verifies the live `token_dispatcher` and `_comm_manager` (`_DeepepManager` for `deepep`) on already-built models and fails closed on mismatch or fake activation.
-- `MOE_EXPERT_GEMM=te | deepgemm`: When set to `deepgemm`, routes only the installed model's `TEGroupedMLP` BF16 forward grouped GEMM (`linear_fc1` / `linear_fc2`) through `deep_gemm.m_grouped_bf16_gemm_nt_contiguous` using zero-copy forward/reverse-contiguous weight views (fresh uncached copies if non-contiguous) and event-guarded per-stream ID staging rings; backward passes remain on native TE. Requires 128-row-aligned MoE padding (non-`native` `TRAIN_PAD`/`MOE_PAD`) and never silently falls back to TE on precondition violation.
+- `MOE_DISPATCHER=deepep` selects regular DeepEP through Megatron's Flex dispatcher.
+  The launch scripts set the construction flags. For an existing training driver,
+  pass the flags from `megatron_dispatcher_args("deepep")` before building the
+  model. The installer checks the live dispatcher against the requested backend.
+- `MOE_EXPERT_GEMM=deepgemm` runs BF16 expert forward passes with DeepGEMM.
+  Keep both training and rollout padding aligned to 128 rows. Backward passes
+  still use TE. The `native_train` baseline requires `MOE_EXPERT_GEMM=te`.
+
+Install the corresponding GPU libraries in every worker environment. DeepGEMM
+can compile new kernels during a run as expert loads change. Reuse a writable
+`DG_JIT_CACHE_DIR` across compatible runs. Keep the same dispatcher when
+reproducing a sampling trajectory. Changing it can change sampled tokens even
+when training and rollout agree within each run.
 
 ```bash
 # Example: 8-layer EP8 with DeepEP flex regular dispatch/combine + DeepGEMM BF16 contiguous forward
@@ -168,9 +180,14 @@ MOE_DISPATCHER=deepep MOE_EXPERT_GEMM=deepgemm \
 HF_CHECKPOINT=/path/to/GLM-5.3-Flash-8layers-bf16 \
 PROMPT_DATA=/path/to/prompts.jsonl \
 RUN_DIR=/local/e2e-deepep-deepgemm \
-CASES=512:64 REPEATS=3 CHECK_KL0=1 STRICT_KL0=1 \
+MEM_FRACTION=0.85 RAW_PROMPTS=1 CASES=512:64 REPEATS=3 CHECK_KL0=1 CHECK_KL0_ALL_REPS=1 STRICT_KL0=1 \
 bash scripts/run_e2e.sh
 ```
+
+This example uses the original prompt lengths and checks every repetition,
+including graph capture. See `moe_backend_counts` in the summary for the
+observed calls. To inspect individual positions, set `SAVE_KL0_TENSORS=1`.
+These files include input and generated token IDs.
 
 ### Train and profile
 

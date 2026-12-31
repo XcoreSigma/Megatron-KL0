@@ -11,6 +11,7 @@ import atexit
 from collections import Counter
 import importlib
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any, Callable
@@ -360,12 +361,12 @@ class MoEBackendObserver:
                     lambda _m=gl_mod, _o=orig_ggg: setattr(_m, "general_grouped_gemm", _o)
                 )
 
-            self._installed = True
             if self._evidence_dir is not None:
                 self._evidence_dir.mkdir(parents=True, exist_ok=True)
                 self.flush_evidence()
                 atexit.register(self.flush_evidence)
                 self._atexit_registered = True
+            self._installed = True
             return self
         except Exception:
             self._rollback()
@@ -410,13 +411,18 @@ class MoEBackendObserver:
     def uninstall(self) -> None:
         if not self._installed:
             return
-        if self._evidence_dir is not None:
-            self.flush_evidence()
-        if self._atexit_registered:
-            atexit.unregister(self.flush_evidence)
-            self._atexit_registered = False
-        self._rollback()
-        self._installed = False
+        try:
+            if self._evidence_dir is not None:
+                self.flush_evidence()
+        except OSError:
+            # A full disk must not interrupt the installer's remaining undo callbacks.
+            logging.getLogger(__name__).exception("Failed to write final MoE backend evidence")
+        finally:
+            if self._atexit_registered:
+                atexit.unregister(self.flush_evidence)
+                self._atexit_registered = False
+            self._rollback()
+            self._installed = False
 
     def __enter__(self) -> "MoEBackendObserver":
         return self.install()

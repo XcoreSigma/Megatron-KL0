@@ -121,6 +121,13 @@ class TestMoEBackendConfigAndScripts(unittest.TestCase):
         with self.assertRaises(ValueError):
             megatron_dispatcher_args("deepepv2")
 
+    def test_native_baseline_does_not_misreport_deepgemm(self):
+        from megatron_kl0.bench.e2e import resolve_backend
+
+        with patch.dict(os.environ, {"ROLLOUT_BACKEND": "native_train"}):
+            with self.assertRaisesRegex(ValueError, "MOE_EXPERT_GEMM=te"):
+                resolve_backend(KL0Config(moe_expert_gemm="deepgemm"))
+
     def test_launch_scripts_four_arms_and_rejection(self):
         repo_root = Path(__file__).resolve().parent.parent
         with tempfile.TemporaryDirectory() as td:
@@ -299,6 +306,22 @@ class TestDispatcherVerificationAndObserver(unittest.TestCase):
                 args=fake_args,
             )
 
+    def test_evidence_failure_restores_hooks_and_allows_retry(self):
+        gl = types.SimpleNamespace(general_grouped_gemm=lambda: None)
+        original = gl.general_grouped_gemm
+        with tempfile.TemporaryDirectory() as tmp:
+            obs = MoEBackendObserver(None, KL0Config(), grouped_linear_module=gl,
+                                     evidence_dir=Path(tmp), rank=0)
+            with patch.object(obs, "flush_evidence", side_effect=OSError("full")):
+                with self.assertRaises(OSError):
+                    obs.install()
+            self.assertIs(gl.general_grouped_gemm, original)
+            obs.install()
+            self.assertIsNot(gl.general_grouped_gemm, original)
+            with patch.object(obs, "snapshot", side_effect=OSError("full")), self.assertLogs(level="ERROR"):
+                obs.uninstall()
+            self.assertIs(gl.general_grouped_gemm, original)
+
     def test_moe_backend_observer_counts_and_uninstall(self):
         ep_cfg = types.SimpleNamespace(
             moe_token_dispatcher_type="flex",
@@ -404,6 +427,11 @@ class TestPaddingMaskAndDeepGemmCPU(unittest.TestCase):
             def combine_postprocess(self, x):
                 return x
 
+        class _KeywordFlex(_FlexDisp):
+            def dispatch_preprocess(self, hs, rm, pr, *, padding_mask):
+                return super().dispatch_preprocess(hs, rm, pr, padding_mask)
+
+        td_kw = _KeywordFlex()
         td_a2a = _A2ADisp()
         td_flex = _FlexDisp()
 
@@ -416,6 +444,7 @@ class TestPaddingMaskAndDeepGemmCPU(unittest.TestCase):
         cache._active_slots_gpu = None
         cache._orig_routes = []
         cache.moe_layers = [
+            types.SimpleNamespace(token_dispatcher=td_kw),
             types.SimpleNamespace(token_dispatcher=td_a2a),
             types.SimpleNamespace(token_dispatcher=td_flex),
         ]
@@ -429,6 +458,9 @@ class TestPaddingMaskAndDeepGemmCPU(unittest.TestCase):
         # 1. AlltoAll 3-arg call during fixed decode slices to B=4 without passing padding_mask.
         self.assertEqual(td_a2a.dispatch_preprocess(hs, rm, pr), "a2a_ok")
         self.assertEqual(a2a_seen[-1], ((4, 1, 8), (4, 2), (4, 2)))
+
+        self.assertEqual(td_kw.dispatch_preprocess(hs, rm, pr, padding_mask=pm), "flex_ok")
+        self.assertTrue(torch.equal(flex_seen[-1][3], pm[:, :4]))
 
         # 2. Flex 4-arg keyword & positional calls slice [1, 16] -> [1, 4].
         self.assertEqual(td_flex.dispatch_preprocess(hs, rm, pr, padding_mask=pm), "flex_ok")
