@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections import Counter, OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import threading
@@ -89,10 +90,12 @@ def _get_deep_gemm_fn():
 
 _MASKED_EVAL_ENV = "MEGATRON_KL0_DEEPGEMM_MASKED_EVAL"
 _MASKED_MAX_TOKENS_ENV = "MEGATRON_KL0_DEEPGEMM_MASKED_MAX_TOKENS"
+_DIRECT_DEEPEP_ENV = "MEGATRON_KL0_DEEPGEMM_DIRECT_DEEPEP"
 _MASKED_BUCKETS = (64, 128, 256)
 _MASKED_EXPECTED_M = {64: 4, 128: 8, 256: 16}
 
 _TRITON_MASKED_OPS: tuple[Callable[..., Any], Callable[..., Any]] | None = None
+_TRITON_DIRECT_DEEPEP_OPS: tuple[Callable[..., Any], Callable[..., Any], Callable[..., Any], Callable[..., Any]] | None = None
 
 
 def _get_deep_gemm_masked_fn():
@@ -162,24 +165,25 @@ def _get_triton_masked_ops() -> tuple[Callable[..., Any], Callable[..., Any]]:
         BLOCK_D: tl.constexpr,
     ):
         pid_e = tl.program_id(0)
-        pid_m = tl.program_id(1)
-        pid_d = tl.program_id(2)
+        pid_d = tl.program_id(1)
         cnt = tl.load(counts_ptr + pid_e).to(tl.int32)
         e_slot = (LOCAL_E - 1 - pid_e) if REV else pid_e
-        if pid_m == 0 and pid_d == 0:
+        if pid_d == 0:
             tl.store(masked_m_ptr + e_slot, cnt)
-        if pid_m >= cnt:
+        if cnt <= 0:
             return
         off = tl.load(offsets_ptr + pid_e).to(tl.int32)
         offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
         mask = offs_d < D
-        row_idx = (off + pid_m).to(tl.int64)
-        val = tl.load(x_ptr + row_idx * stride_x_m + offs_d, mask=mask)
-        tl.store(
-            out_ptr + e_slot.to(tl.int64) * stride_o_e + pid_m.to(tl.int64) * stride_o_m + offs_d,
-            val,
-            mask=mask,
-        )
+        base_o = e_slot.to(tl.int64) * stride_o_e
+        for m in range(0, cnt):
+            row_idx = (off + m).to(tl.int64)
+            val = tl.load(x_ptr + row_idx * stride_x_m + offs_d, mask=mask)
+            tl.store(
+                out_ptr + base_o + m.to(tl.int64) * stride_o_m + offs_d,
+                val,
+                mask=mask,
+            )
 
     @triton.jit
     def _gather_3d_to_2d_kernel(
@@ -196,21 +200,22 @@ def _get_triton_masked_ops() -> tuple[Callable[..., Any], Callable[..., Any]]:
         BLOCK_D: tl.constexpr,
     ):
         pid_e = tl.program_id(0)
-        pid_m = tl.program_id(1)
-        pid_d = tl.program_id(2)
+        pid_d = tl.program_id(1)
         cnt = tl.load(counts_ptr + pid_e).to(tl.int32)
-        if pid_m >= cnt:
+        if cnt <= 0:
             return
         e_slot = (LOCAL_E - 1 - pid_e) if REV else pid_e
         off = tl.load(offsets_ptr + pid_e).to(tl.int32)
         offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
         mask = offs_d < D
-        val = tl.load(
-            x3d_ptr + e_slot.to(tl.int64) * stride_x_e + pid_m.to(tl.int64) * stride_x_m + offs_d,
-            mask=mask,
-        )
-        row_idx = (off + pid_m).to(tl.int64)
-        tl.store(out_ptr + row_idx * stride_o_m + offs_d, val, mask=mask)
+        base_x = e_slot.to(tl.int64) * stride_x_e
+        for m in range(0, cnt):
+            val = tl.load(
+                x3d_ptr + base_x + m.to(tl.int64) * stride_x_m + offs_d,
+                mask=mask,
+            )
+            row_idx = (off + m).to(tl.int64)
+            tl.store(out_ptr + row_idx * stride_o_m + offs_d, val, mask=mask)
 
     def _scatter_cuda(
         x: torch.Tensor,
@@ -222,10 +227,9 @@ def _get_triton_masked_ops() -> tuple[Callable[..., Any], Callable[..., Any]]:
         rev: bool,
         n_valid: int,
     ) -> None:
-        local_e, max_m, d = out_3d.shape
+        local_e, _, d = out_3d.shape
         block_d = 512
-        grid_m = max(1, min(max_m, n_valid))
-        grid = (local_e, grid_m, triton.cdiv(d, block_d))
+        grid = (local_e, triton.cdiv(d, block_d))
         _scatter_2d_to_3d_kernel[grid](
             x,
             out_3d,
@@ -251,10 +255,9 @@ def _get_triton_masked_ops() -> tuple[Callable[..., Any], Callable[..., Any]]:
         rev: bool,
         n_valid: int,
     ) -> None:
-        local_e, max_m, d = x_3d.shape
+        local_e, _, d = x_3d.shape
         block_d = 512
-        grid_m = max(1, min(max_m, n_valid))
-        grid = (local_e, grid_m, triton.cdiv(d, block_d))
+        grid = (local_e, triton.cdiv(d, block_d))
         _gather_3d_to_2d_kernel[grid](
             x_3d,
             out_2d,
@@ -272,6 +275,363 @@ def _get_triton_masked_ops() -> tuple[Callable[..., Any], Callable[..., Any]]:
 
     _TRITON_MASKED_OPS = (_scatter_cuda, _gather_cuda)
     return _TRITON_MASKED_OPS
+
+
+def _get_triton_direct_deepep_ops() -> tuple[Callable[..., Any], Callable[..., Any], Callable[..., Any], Callable[..., Any]]:
+    global _TRITON_DIRECT_DEEPEP_OPS
+    if _TRITON_DIRECT_DEEPEP_OPS is not None:
+        return _TRITON_DIRECT_DEEPEP_OPS
+
+    import triton
+    import triton.language as tl
+    from triton.language.extra.cuda import libdevice
+
+    @triton.jit
+    def _direct_meta_kernel(
+        indices_ptr,
+        probs_ptr,
+        tok_slot_ptr,
+        probs_3d_ptr,
+        masked_m1_ptr,
+        masked_m2_ptr,
+        n_recv,
+        stride_i0,
+        stride_p0,
+        stride_ts0,
+        TOPK: tl.constexpr,
+        TOPK_PAD: tl.constexpr,
+        LOCAL_E: tl.constexpr,
+        MAX_M: tl.constexpr,
+        REV1: tl.constexpr,
+        REV2: tl.constexpr,
+    ):
+        e = tl.program_id(0)
+        e_slot1 = (LOCAL_E - 1 - e) if REV1 else e
+        e_slot2 = (LOCAL_E - 1 - e) if REV2 else e
+        k_offs = tl.arange(0, TOPK_PAD)
+        k_mask = k_offs < TOPK
+        slot = 0
+        for r in range(0, n_recv):
+            idx_vec = tl.load(indices_ptr + r * stride_i0 + k_offs, mask=k_mask, other=-1)
+            match = idx_vec == e
+            if tl.sum(match.to(tl.int32), axis=0) > 0:
+                k_hit = tl.sum(tl.where(match, k_offs, 0), axis=0)
+                p_val = tl.load(probs_ptr + r * stride_p0 + k_hit).to(tl.float32)
+                tl.store(tok_slot_ptr + r * stride_ts0 + k_hit, slot)
+                tl.store(probs_3d_ptr + e_slot1.to(tl.int64) * MAX_M + slot, p_val)
+                slot += 1
+        tl.store(masked_m1_ptr + e_slot1, slot)
+        if REV2 != REV1:
+            tl.store(masked_m2_ptr + e_slot2, slot)
+
+    @triton.jit
+    def _direct_scatter_kernel(
+        recv_x_ptr,
+        indices_ptr,
+        tok_slot_ptr,
+        x_3d_ptr,
+        stride_rx0,
+        stride_i0,
+        stride_ts0,
+        stride_x3_e,
+        stride_x3_m,
+        TOPK: tl.constexpr,
+        LOCAL_E: tl.constexpr,
+        REV1: tl.constexpr,
+        H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        bh = tl.program_id(1)
+        cols = bh * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask = cols < H
+        val = tl.load(recv_x_ptr + r.to(tl.int64) * stride_rx0 + cols, mask=mask)
+        for k in tl.static_range(0, TOPK):
+            e = tl.load(indices_ptr + r * stride_i0 + k).to(tl.int32)
+            if e >= 0:
+                slot = tl.load(tok_slot_ptr + r * stride_ts0 + k).to(tl.int32)
+                e_slot1 = (LOCAL_E - 1 - e) if REV1 else e
+                tl.store(
+                    x_3d_ptr + e_slot1.to(tl.int64) * stride_x3_e + slot.to(tl.int64) * stride_x3_m + cols,
+                    val,
+                    mask=mask,
+                )
+
+    @triton.jit
+    def _swiglu_mul_probs_3d_kernel(
+        out1_3d_ptr,
+        probs_3d_ptr,
+        masked_m1_ptr,
+        act_3d_ptr,
+        stride_o1_e,
+        stride_o1_m,
+        stride_a_e,
+        stride_a_m,
+        clamp_limit,
+        LOCAL_E: tl.constexpr,
+        MAX_M: tl.constexpr,
+        REV1: tl.constexpr,
+        REV2: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        ACT_MODE: tl.constexpr,
+    ):
+        e = tl.program_id(0)
+        bd = tl.program_id(1)
+        e_slot1 = (LOCAL_E - 1 - e) if REV1 else e
+        e_slot2 = (LOCAL_E - 1 - e) if REV2 else e
+        cnt = tl.load(masked_m1_ptr + e_slot1).to(tl.int32)
+        if cnt <= 0:
+            return
+        cols = bd * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask = cols < D
+        base_o1 = e_slot1.to(tl.int64) * stride_o1_e
+        base_a = e_slot2.to(tl.int64) * stride_a_e
+        base_p = e_slot1.to(tl.int64) * MAX_M
+        for m in range(0, cnt):
+            p = tl.load(probs_3d_ptr + base_p + m).to(tl.float32)
+            row_o1 = base_o1 + m.to(tl.int64) * stride_o1_m
+            x0 = tl.load(out1_3d_ptr + row_o1 + cols, mask=mask).to(tl.float32)
+            x1 = tl.load(out1_3d_ptr + row_o1 + D + cols, mask=mask).to(tl.float32)
+            if ACT_MODE == 0:
+                # Bit-exact match to Megatron weighted_bias_swiglu_impl (nvFuser FP32 SwiGLU * p -> BF16).
+                out = ((x0 / (1.0 + libdevice.exp(-x0))) * x1 * p).to(tl.bfloat16)
+            elif ACT_MODE == 1:
+                # Bit-exact match to (te.ops.SwiGLU()(fc1) * probs).to(bf16).
+                sig = tl.div_rn(1.0, 1.0 + libdevice.exp(-x0))
+                act = ((x0 * sig) * x1).to(tl.bfloat16)
+                out = (act.to(tl.float32) * p).to(tl.bfloat16)
+            else:
+                # ACT_MODE == 2: Bit-exact match to (glm5_next.ops.ClampedSwiGLU(limit)(fc1) * probs).to(bf16).
+                g = tl.minimum(x0, clamp_limit)
+                u = tl.minimum(tl.maximum(x1, -clamp_limit), clamp_limit)
+                act = ((g / (1.0 + libdevice.exp(-g))) * u).to(tl.bfloat16)
+                out = (act.to(tl.float32) * p).to(tl.bfloat16)
+            tl.store(act_3d_ptr + base_a + m.to(tl.int64) * stride_a_m + cols, out, mask=mask)
+
+    @triton.jit
+    def _direct_unpermute_kernel(
+        out2_3d_ptr,
+        indices_ptr,
+        tok_slot_ptr,
+        out_recv_ptr,
+        stride_o2_e,
+        stride_o2_m,
+        stride_i0,
+        stride_ts0,
+        stride_or0,
+        TOPK: tl.constexpr,
+        TOPK_PAD: tl.constexpr,
+        LOCAL_E: tl.constexpr,
+        REV2: tl.constexpr,
+        H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        bh = tl.program_id(1)
+        cols = bh * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask = cols < H
+        k_offs = tl.arange(0, TOPK_PAD)
+        k_mask = k_offs < TOPK
+        e_vec = tl.load(indices_ptr + r * stride_i0 + k_offs, mask=k_mask, other=-1).to(tl.int32)
+        s_vec = tl.load(tok_slot_ptr + r * stride_ts0 + k_offs, mask=k_mask, other=0).to(tl.int32)
+        acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        prev_e = LOCAL_E
+        for _ in tl.static_range(0, TOPK):
+            cand = tl.where(e_vec < prev_e, e_vec, -1)
+            max_e = tl.max(cand, axis=0)
+            if max_e >= 0:
+                is_max = e_vec == max_e
+                slot = tl.sum(tl.where(is_max, s_vec, 0), axis=0)
+                e_slot2 = (LOCAL_E - 1 - max_e) if REV2 else max_e
+                v = tl.load(
+                    out2_3d_ptr + e_slot2.to(tl.int64) * stride_o2_e + slot.to(tl.int64) * stride_o2_m + cols,
+                    mask=mask,
+                ).to(tl.float32)
+                acc += v
+                prev_e = max_e
+        tl.store(out_recv_ptr + r.to(tl.int64) * stride_or0 + cols, acc.to(tl.bfloat16), mask=mask)
+
+    def _run_meta(
+        indices: torch.Tensor,
+        probs: torch.Tensor,
+        tok_slot: torch.Tensor,
+        probs_3d: torch.Tensor,
+        masked_m1: torch.Tensor,
+        masked_m2: torch.Tensor,
+        *,
+        local_e: int,
+        max_m: int,
+        rev1: bool,
+        rev2: bool,
+    ) -> None:
+        n_recv, topk = int(indices.shape[0]), int(indices.shape[1])
+        topk_pad = max(2, triton.next_power_of_2(topk))
+        _direct_meta_kernel[(local_e,)](
+            indices,
+            probs,
+            tok_slot,
+            probs_3d,
+            masked_m1,
+            masked_m2,
+            n_recv,
+            indices.stride(0),
+            probs.stride(0),
+            tok_slot.stride(0),
+            TOPK=topk,
+            TOPK_PAD=topk_pad,
+            LOCAL_E=local_e,
+            MAX_M=max_m,
+            REV1=rev1,
+            REV2=rev2,
+            num_warps=4,
+        )
+
+    def _run_scatter(
+        recv_x: torch.Tensor,
+        indices: torch.Tensor,
+        tok_slot: torch.Tensor,
+        x_3d: torch.Tensor,
+        *,
+        local_e: int,
+        rev1: bool,
+    ) -> None:
+        n_recv, h = int(recv_x.shape[0]), int(recv_x.shape[1])
+        topk = int(indices.shape[1])
+        block_h = 512
+        _direct_scatter_kernel[(n_recv, triton.cdiv(h, block_h))](
+            recv_x,
+            indices,
+            tok_slot,
+            x_3d,
+            recv_x.stride(0),
+            indices.stride(0),
+            tok_slot.stride(0),
+            x_3d.stride(0),
+            x_3d.stride(1),
+            TOPK=topk,
+            LOCAL_E=local_e,
+            REV1=rev1,
+            H=h,
+            BLOCK_H=block_h,
+            num_warps=8,
+        )
+
+    def _run_swiglu_3d(
+        out1_3d: torch.Tensor,
+        probs_3d: torch.Tensor,
+        masked_m1: torch.Tensor,
+        act_3d: torch.Tensor,
+        *,
+        local_e: int,
+        max_m: int,
+        rev1: bool,
+        rev2: bool,
+        act_mode: int,
+        clamp_limit: float = 0.0,
+    ) -> None:
+        d = int(act_3d.shape[2])
+        block_d = 512
+        _swiglu_mul_probs_3d_kernel[(local_e, triton.cdiv(d, block_d))](
+            out1_3d,
+            probs_3d,
+            masked_m1,
+            act_3d,
+            out1_3d.stride(0),
+            out1_3d.stride(1),
+            act_3d.stride(0),
+            act_3d.stride(1),
+            float(clamp_limit),
+            LOCAL_E=local_e,
+            MAX_M=max_m,
+            REV1=rev1,
+            REV2=rev2,
+            D=d,
+            BLOCK_D=block_d,
+            ACT_MODE=act_mode,
+            num_warps=8,
+        )
+
+    def _run_unpermute(
+        out2_3d: torch.Tensor,
+        indices: torch.Tensor,
+        tok_slot: torch.Tensor,
+        out_recv: torch.Tensor,
+        *,
+        local_e: int,
+        rev2: bool,
+    ) -> None:
+        n_recv, h = int(out_recv.shape[0]), int(out_recv.shape[1])
+        topk = int(indices.shape[1])
+        topk_pad = max(2, triton.next_power_of_2(topk))
+        block_h = 512
+        _direct_unpermute_kernel[(n_recv, triton.cdiv(h, block_h))](
+            out2_3d,
+            indices,
+            tok_slot,
+            out_recv,
+            out2_3d.stride(0),
+            out2_3d.stride(1),
+            indices.stride(0),
+            tok_slot.stride(0),
+            out_recv.stride(0),
+            TOPK=topk,
+            TOPK_PAD=topk_pad,
+            LOCAL_E=local_e,
+            REV2=rev2,
+            H=h,
+            BLOCK_H=block_h,
+            num_warps=8,
+        )
+
+    _TRITON_DIRECT_DEEPEP_OPS = (_run_meta, _run_scatter, _run_swiglu_3d, _run_unpermute)
+    return _TRITON_DIRECT_DEEPEP_OPS
+
+
+def _classify_direct_swiglu_mode(experts: Any, cfg: Any) -> tuple[int, float] | None:
+    """Return ``(act_mode, clamp_limit)`` or ``None`` if unsupported.
+
+    - ``(0, 0.0)``: unclamped fused weighted SwiGLU (``weighted_bias_swiglu_impl``).
+    - ``(1, 0.0)``: unclamped ``transformer_engine.*.SwiGLU``.
+    - ``(2, limit)``: ``glm5_next.ops.ClampedSwiGLU`` with finite positive ``limit``
+      matching ``cfg.activation_func_clamp_value``.
+    """
+    if (
+        getattr(cfg, "activation_func_fp8_input_store", False)
+        or getattr(cfg, "activation_func_tanh_clamp_scale", None) is not None
+        or getattr(cfg, "activation_func_tanh_clamp_scale_linear", None) is not None
+    ):
+        return None
+    clamp_val = getattr(cfg, "activation_func_clamp_value", None)
+    use_te_act = bool(getattr(cfg, "use_te_activation_func", False))
+    if not use_te_act:
+        if (
+            clamp_val is None
+            and bool(getattr(cfg, "bias_activation_fusion", False))
+            and bool(getattr(cfg, "gated_linear_unit", False))
+            and getattr(experts, "activation_func", None) == F.silu
+        ):
+            return (0, 0.0)
+        return None
+    act_fn = getattr(experts, "activation_func", None)
+    if act_fn is None:
+        return None
+    act_cls = type(act_fn)
+    mod_name = getattr(act_cls, "__module__", "")
+    if clamp_val is None and act_cls.__name__ == "SwiGLU" and "transformer_engine" in mod_name:
+        return (1, 0.0)
+    if act_cls.__name__ == "ClampedSwiGLU" and "glm5_next" in mod_name:
+        limit = getattr(act_fn, "limit", None)
+        if (
+            isinstance(limit, (int, float))
+            and not isinstance(limit, bool)
+            and limit > 0.0
+            and math.isfinite(float(limit))
+            and clamp_val is not None
+            and float(clamp_val) == float(limit)
+        ):
+            return (2, float(limit))
+    return None
 
 
 def _scatter_2d_to_3d(
@@ -634,6 +994,7 @@ class DeepGemmExpertController:
         weighted_swiglu_fn: Callable[..., Any] | None = None,
         masked_eval: bool | None = None,
         masked_max_tokens: int | None = None,
+        direct_deepep: bool | None = None,
         te_grouped_mlp_cls: type | None = None,
         ring_size: int = 16,
         jit_cache_dir: str | Path | None = None,
@@ -663,6 +1024,9 @@ class DeepGemmExpertController:
         self._masked_eval_enabled = (
             parse_bool_env(_MASKED_EVAL_ENV, True) if masked_eval is None else bool(masked_eval)
         )
+        self._direct_deepep_enabled = (
+            parse_bool_env(_DIRECT_DEEPEP_ENV, True) if direct_deepep is None else bool(direct_deepep)
+        )
         raw_max_tok = (
             int(masked_max_tokens)
             if masked_max_tokens is not None
@@ -672,7 +1036,9 @@ class DeepGemmExpertController:
         self._te_grouped_mlp_cls = te_grouped_mlp_cls if te_grouped_mlp_cls is not None else get_te_grouped_mlp_cls()
         self._id_builder = ExpertIdBuilder(ring_size=ring_size)
         self._weight_views: "OrderedDict[tuple[Any, ...], tuple[torch.Tensor, bool, str]]" = OrderedDict()
+        self._fast_weight_views: dict[int, tuple[tuple[Any, ...], torch.device, tuple[torch.Tensor, bool, str]]] = {}
         self._masked_buffers: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
+        self._direct_deepep_buffers: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = {}
         self._wrapped_linears: list[tuple[Any, bool, Any]] = []
         self._attached_mlps: list[Any] = []
         self._target_mlp_ids: set[int] = set()
@@ -818,7 +1184,9 @@ class DeepGemmExpertController:
                 return
             self._restore_wrapped_linears()
             self._weight_views.clear()
+            self._fast_weight_views.clear()
             self._masked_buffers.clear()
+            self._direct_deepep_buffers.clear()
             self._id_builder.clear()
             _ACTIVE_CONTROLLERS.discard(self)
             if _MODEL_CONTROLLERS.get(self.model) is self:
@@ -828,6 +1196,299 @@ class DeepGemmExpertController:
                 _ORIG_GENERAL_GROUPED_GEMM = None
                 _PATCHED_GL_MODULE = None
             self._uninstalled = True
+
+    def _prepare_linear_weights_fast(self, lin: Any) -> tuple[torch.Tensor, bool, str] | None:
+        ws = _extract_grouped_linear_weights(lin)
+        if not ws:
+            return None
+        w0 = ws[0]
+        dev = w0.device
+        sig = tuple((w.data_ptr(), w.shape, w.stride(), w.dtype) for w in ws)
+        lin_id = id(lin)
+        cached = self._fast_weight_views.get(lin_id)
+        if cached is not None and cached[0] == sig and cached[1] == dev:
+            return cached[2]
+        res = prepare_grouped_weights(ws, view_cache=self._weight_views)
+        if res[2] != "copy":
+            self._fast_weight_views[lin_id] = (sig, dev, res)
+        else:
+            self._fast_weight_views.pop(lin_id, None)
+        return res
+
+    def _get_direct_deepep_buffers(
+        self,
+        device: torch.device,
+        local_e: int,
+        max_m: int,
+        n_recv: int,
+        topk: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        stream = torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else None
+        key = (str(device), stream, local_e, max_m, topk)
+        bufs = self._direct_deepep_buffers.get(key)
+        if bufs is None or bufs[0].shape[0] < n_recv:
+            cap_recv = max(n_recv, 256)
+            bufs = (
+                torch.empty((cap_recv, topk), dtype=torch.int32, device=device),
+                torch.empty((local_e, max_m), dtype=torch.float32, device=device),
+            )
+            self._direct_deepep_buffers[key] = bufs
+        return bufs
+
+    def try_run_direct_deepep_masked_eval(
+        self,
+        mlp: Any,
+        recv_x: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Run small-batch eval directly from DeepEP dispatch output to combine input.
+
+        Bypasses ``fused_indices_to_multihot`` + ``fused_permute`` + 4x 2D<->3D
+        scatter/gather + ``fused_unpermute`` by scattering ``recv_x`` directly into the
+        3D masked DeepGEMM buffers, applying bit-exact 3D SwiGLU*probs, and unpermuting
+        from 3D directly back to ``[N_recv, H]`` in ascending-expert FP32 accumulation
+        order. Returns ``None`` whenever any precondition is not met so the caller runs
+        the standard ``routed_experts_compute`` path with zero silent numeric change.
+        """
+        if (
+            not self._direct_deepep_enabled
+            or not self._masked_eval_enabled
+            or self._uninstalled
+            or self._masked_gemm_fn is None
+            or getattr(mlp, "training", False)
+            or torch.is_grad_enabled()
+            or parse_bool_env("ROW_STATS", False)
+        ):
+            return None
+
+        experts = getattr(mlp, "experts", None)
+        if (
+            experts is None
+            or id(experts) not in self._target_mlp_ids
+            or getattr(experts, "training", False)
+            or getattr(experts, "_with_fused_impl", False)
+            or getattr(experts, "_use_grouped_tensor", False)
+            or getattr(experts, "offload_expert_fc1", False)
+            or getattr(experts, "offload_moe_act", False)
+        ):
+            return None
+
+        if (
+            not isinstance(recv_x, torch.Tensor)
+            or recv_x.dtype != torch.bfloat16
+            or recv_x.ndim != 2
+        ):
+            return None
+
+        td = getattr(mlp, "token_dispatcher", None)
+        cm = getattr(td, "_comm_manager", None) if td is not None else None
+        if cm is None or type(cm).__name__ != "_DeepepManager":
+            return None
+        if not getattr(cm, "permute_fusion", False):
+            return None
+        cm_cfg = getattr(cm, "config", None)
+        if cm_cfg is not None and getattr(cm_cfg, "moe_router_padding_for_quantization", False):
+            return None
+        if getattr(cm, "router_dtype", None) == "fp64":
+            return None
+
+        indices = getattr(cm, "dispatched_indices", None)
+        probs = getattr(cm, "dispatched_probs", None)
+        tokens_per_expert = getattr(cm, "tokens_per_expert", None)
+        if (
+            not isinstance(indices, torch.Tensor)
+            or not isinstance(probs, torch.Tensor)
+            or tokens_per_expert is None
+            or indices.ndim != 2
+            or probs.shape != indices.shape
+            or probs.dtype != torch.float32
+            or indices.device != recv_x.device
+            or probs.device != recv_x.device
+        ):
+            return None
+
+        n_recv = int(recv_x.shape[0])
+        if int(indices.shape[0]) != n_recv:
+            return None
+        topk = int(indices.shape[1])
+        if topk <= 0 or topk > 16:
+            return None
+
+        cfg = getattr(experts, "config", None)
+        if cfg is None:
+            return None
+        if (
+            getattr(cfg, "fp8", False)
+            or getattr(cfg, "fp4", False)
+            or getattr(cfg, "moe_apply_probs_on_input", False)
+            or getattr(cfg, "moe_mlp_glu_interleave_size", None) is not None
+        ):
+            return None
+
+        act_spec = _classify_direct_swiglu_mode(experts, cfg)
+        if act_spec is None:
+            return None
+        act_mode, clamp_limit = act_spec
+
+        lin1 = getattr(experts, "linear_fc1", None)
+        lin2 = getattr(experts, "linear_fc2", None)
+        if lin1 is None or lin2 is None:
+            return None
+        for lin in (lin1, lin2):
+            if (
+                getattr(lin, "apply_bias", False)
+                or getattr(lin, "fp8", False)
+                or getattr(lin, "sequence_parallel", False)
+            ):
+                return None
+
+        if isinstance(tokens_per_expert, torch.Tensor):
+            if tokens_per_expert.is_cuda:
+                # Avoid a surprise D2H sync if a custom/test manager placed counts on CUDA.
+                return None
+            n_valid = int(tokens_per_expert.sum().item())
+        else:
+            n_valid = int(sum(tokens_per_expert))
+
+        dev = recv_x.device
+        if n_recv == 0 or n_valid == 0:
+            w2_res = self._prepare_linear_weights_fast(lin2)
+            if w2_res is None:
+                return None
+            h_out = int(w2_res[0].shape[1])
+            self._counts["eval.deepgemm_empty"] += 2
+            self._counts["eval.deepgemm_masked_empty"] += 1
+            self._counts["eval.deepgemm_direct_deepep"] += 1
+            if n_recv == 0:
+                return torch.empty((0, h_out), dtype=torch.bfloat16, device=dev)
+            return torch.zeros((n_recv, h_out), dtype=torch.bfloat16, device=dev)
+
+        bucket_cfg = _select_masked_bucket(n_valid, self._masked_max_tokens)
+        if bucket_cfg is None:
+            return None
+        max_m, expected_m = bucket_cfg
+
+        w1_res = self._prepare_linear_weights_fast(lin1)
+        w2_res = self._prepare_linear_weights_fast(lin2)
+        if w1_res is None or w2_res is None:
+            return None
+        w1_packed, rev1, w1_kind = w1_res
+        w2_packed, rev2, w2_kind = w2_res
+        local_e, fc1_out, h_in = w1_packed.shape
+        local_e2, h_out, fc2_in = w2_packed.shape
+        if local_e2 != local_e or int(recv_x.shape[1]) != h_in or fc1_out != 2 * fc2_in:
+            return None
+        if w1_packed.device != dev or w2_packed.device != dev:
+            return None
+        if len(tokens_per_expert) != local_e:
+            return None
+
+        x_3d, out1_3d, act_3d, out2_3d, masked_m1, masked_m2, _ = self._get_masked_buffers(
+            dev, local_e, max_m, h_in, fc1_out, fc2_in, h_out
+        )
+        m2_buf = masked_m1 if rev1 == rev2 else masked_m2
+        recv_c = recv_x if recv_x.is_contiguous() else recv_x.contiguous()
+        idx_c = indices if indices.is_contiguous() else indices.contiguous()
+        probs_c = probs if probs.is_contiguous() else probs.contiguous()
+        out_recv = torch.empty((n_recv, h_out), dtype=torch.bfloat16, device=dev)
+
+        if dev.type == "cuda":
+            tok_slot, probs_3d = self._get_direct_deepep_buffers(dev, local_e, max_m, n_recv, topk)
+            run_meta, run_scatter, run_swiglu_3d, run_unpermute = _get_triton_direct_deepep_ops()
+            run_meta(
+                idx_c,
+                probs_c,
+                tok_slot,
+                probs_3d,
+                masked_m1,
+                m2_buf,
+                local_e=local_e,
+                max_m=max_m,
+                rev1=rev1,
+                rev2=rev2,
+            )
+            run_scatter(recv_c, idx_c, tok_slot, x_3d, local_e=local_e, rev1=rev1)
+            self._masked_gemm_fn(x_3d, w1_packed, out1_3d, masked_m1, expected_m)
+            run_swiglu_3d(
+                out1_3d,
+                probs_3d,
+                masked_m1,
+                act_3d,
+                local_e=local_e,
+                max_m=max_m,
+                rev1=rev1,
+                rev2=rev2,
+                act_mode=act_mode,
+                clamp_limit=clamp_limit,
+            )
+            self._masked_gemm_fn(act_3d, w2_packed, out2_3d, m2_buf, expected_m)
+            run_unpermute(out2_3d, idx_c, tok_slot, out_recv, local_e=local_e, rev2=rev2)
+        else:
+            # Pure-PyTorch CPU reference matching TE moe_unpermute descending-expert FP32 accumulation.
+            idx_list = idx_c.tolist()
+            probs_list = probs_c.tolist()
+            tok_slot_cpu = [[-1] * topk for _ in range(n_recv)]
+            probs_3d_cpu = torch.zeros((local_e, max_m), dtype=torch.float32, device=dev)
+            masked_m1.zero_()
+            if rev1 != rev2:
+                masked_m2.zero_()
+            for e in range(local_e):
+                es1 = (local_e - 1 - e) if rev1 else e
+                es2 = (local_e - 1 - e) if rev2 else e
+                slot = 0
+                for r in range(n_recv):
+                    row_idx = idx_list[r]
+                    for k in range(topk):
+                        if row_idx[k] == e:
+                            tok_slot_cpu[r][k] = slot
+                            probs_3d_cpu[es1, slot] = probs_list[r][k]
+                            x_3d[es1, slot].copy_(recv_c[r])
+                            slot += 1
+                            break
+                masked_m1[es1] = slot
+                if rev1 != rev2:
+                    masked_m2[es2] = slot
+            self._masked_gemm_fn(x_3d, w1_packed, out1_3d, masked_m1, expected_m)
+            for e in range(local_e):
+                es1 = (local_e - 1 - e) if rev1 else e
+                es2 = (local_e - 1 - e) if rev2 else e
+                cnt = int(masked_m1[es1].item())
+                if cnt > 0:
+                    fc1_e = out1_3d[es1, :cnt].float()
+                    x0, x1 = fc1_e[:, :fc2_in], fc1_e[:, fc2_in:]
+                    p_e = probs_3d_cpu[es1, :cnt].unsqueeze(-1)
+                    if act_mode == 0:
+                        act_e = (F.silu(x0) * x1 * p_e).to(torch.bfloat16)
+                    elif act_mode == 1:
+                        act_e = ((F.silu(x0) * x1).to(torch.bfloat16).float() * p_e).to(torch.bfloat16)
+                    else:
+                        g_c = x0.clamp(max=clamp_limit)
+                        u_c = x1.clamp(-clamp_limit, clamp_limit)
+                        act_e = ((F.silu(g_c) * u_c).to(torch.bfloat16).float() * p_e).to(torch.bfloat16)
+                    act_3d[es2, :cnt].copy_(act_e)
+            self._masked_gemm_fn(act_3d, w2_packed, out2_3d, m2_buf, expected_m)
+            for r in range(n_recv):
+                pairs = sorted(
+                    (
+                        (e_id, tok_slot_cpu[r][k])
+                        for k, e_id in enumerate(idx_list[r])
+                        if e_id >= 0
+                    ),
+                    reverse=True,
+                )
+                acc = torch.zeros((h_out,), dtype=torch.float32, device=dev)
+                for e_id, slot in pairs:
+                    es2 = (local_e - 1 - e_id) if rev2 else e_id
+                    acc = acc + out2_3d[es2, slot].float()
+                out_recv[r].copy_(acc.to(torch.bfloat16))
+
+        self._counts["eval.deepgemm_forward"] += 2
+        self._counts["eval.deepgemm_masked_forward"] += 2
+        self._counts["eval.deepgemm_direct_deepep"] += 1
+        self._counts[f"eval.deepgemm_masked_bucket_{max_m}"] += 1
+        self._counts["eval.deepgemm_masked_valid_tokens"] += n_valid
+        self._counts[w1_kind] += 1
+        self._counts[w2_kind] += 1
+        return out_recv
 
     def _get_masked_buffers(
         self,
@@ -951,13 +1612,12 @@ class DeepGemmExpertController:
             return None
         max_m, expected_m = bucket_cfg
 
-        w1_list = _extract_grouped_linear_weights(lin1)
-        w2_list = _extract_grouped_linear_weights(lin2)
-        if not w1_list or not w2_list or len(w1_list) != len(w2_list):
+        w1_res = self._prepare_linear_weights_fast(lin1)
+        w2_res = self._prepare_linear_weights_fast(lin2)
+        if w1_res is None or w2_res is None:
             return None
-
-        w1_packed, rev1, w1_kind = prepare_grouped_weights(w1_list, view_cache=self._weight_views)
-        w2_packed, rev2, w2_kind = prepare_grouped_weights(w2_list, view_cache=self._weight_views)
+        w1_packed, rev1, w1_kind = w1_res
+        w2_packed, rev2, w2_kind = w2_res
         local_e, fc1_out, h_in = w1_packed.shape
         local_e2, h_out, fc2_in = w2_packed.shape
         if local_e2 != local_e or int(x.shape[1]) != h_in or fc1_out != 2 * fc2_in:
@@ -1094,6 +1754,7 @@ def install_deepgemm_experts(
     weighted_swiglu_fn: Callable[..., Any] | None = None,
     masked_eval: bool | None = None,
     masked_max_tokens: int | None = None,
+    direct_deepep: bool | None = None,
     te_grouped_mlp_cls: type | None = None,
     ring_size: int = 16,
     jit_cache_dir: str | Path | None = None,
@@ -1110,6 +1771,7 @@ def install_deepgemm_experts(
         weighted_swiglu_fn=weighted_swiglu_fn,
         masked_eval=masked_eval,
         masked_max_tokens=masked_max_tokens,
+        direct_deepep=direct_deepep,
         te_grouped_mlp_cls=te_grouped_mlp_cls,
         ring_size=ring_size,
         jit_cache_dir=jit_cache_dir,

@@ -1368,6 +1368,260 @@ class TestStage2MaskedAndGraphMoEStaticCPU(unittest.TestCase):
             ],
         )
 
+    def test_try_run_direct_deepep_masked_eval_cpu_edge_cases_and_guards(self):
+        import torch
+        import torch.nn.functional as F
+
+        from megatron_kl0.kernels.deepgemm_moe import install_deepgemm_experts
+
+        g, h, ffn = 6, 16, 8
+
+        def _fake_masked_gemm(x_3d, w_3d, out_3d, masked_m, expected_m):
+            for e in range(x_3d.shape[0]):
+                cnt = int(masked_m[e].item())
+                if cnt > 0:
+                    out_3d[e, :cnt].copy_(
+                        torch.matmul(x_3d[e, :cnt].float(), w_3d[e].float().t()).to(torch.bfloat16)
+                    )
+
+        gl_mod = types.SimpleNamespace(general_grouped_gemm=lambda *a, **kw: None)
+
+        class _MockLin:
+            def __init__(self, weights):
+                self._weights = weights
+                self.apply_bias = False
+                self.fp8 = False
+                self.sequence_parallel = False
+
+            def _get_weight_tensors(self):
+                return self._weights
+
+            def forward(self, *a, **kw):
+                raise AssertionError("contiguous forward must not be called")
+
+        class _MockExperts:
+            def __init__(self, w1, w2, *, clamp=None):
+                self.training = False
+                self._with_fused_impl = False
+                self._use_grouped_tensor = False
+                self.offload_expert_fc1 = False
+                self.offload_moe_act = False
+                self.config = types.SimpleNamespace(
+                    fp8=None,
+                    fp4=None,
+                    moe_apply_probs_on_input=False,
+                    use_te_activation_func=False,
+                    bias_activation_fusion=True,
+                    gated_linear_unit=True,
+                    moe_mlp_glu_interleave_size=None,
+                    activation_func_fp8_input_store=False,
+                    activation_func_clamp_value=clamp,
+                    activation_func_tanh_clamp_scale=None,
+                    activation_func_tanh_clamp_scale_linear=None,
+                )
+                self.activation_func = F.silu
+                self.linear_fc1 = _MockLin(w1)
+                self.linear_fc2 = _MockLin(w2)
+
+        class _DeepepManager:
+            def __init__(self, indices, probs, tpe, *, permute_fusion=True, pad_q=False, router_dtype="fp32"):
+                self.dispatched_indices = indices
+                self.dispatched_probs = probs
+                self.tokens_per_expert = tpe
+                self.permute_fusion = permute_fusion
+                self.router_dtype = router_dtype
+                self.config = types.SimpleNamespace(moe_router_padding_for_quantization=pad_q)
+
+        class _MockMoE:
+            def __init__(self, experts, cm):
+                self.training = False
+                self.experts = experts
+                self.token_dispatcher = types.SimpleNamespace(_comm_manager=cm)
+
+            def modules(self):
+                return [self, self.experts]
+
+        torch.manual_seed(11)
+        w1_buf = torch.randn(g, 2 * ffn, h, dtype=torch.bfloat16) * 0.1
+        w2_buf = torch.randn(g, h, ffn, dtype=torch.bfloat16) * 0.1
+        recv_x = torch.randn(5, h, dtype=torch.bfloat16)
+        # Non-power-of-2 topk=6 with multi-expert rows and dropped (-1) slots
+        indices = torch.tensor(
+            [
+                [3, 0, -1, -1, -1, -1],
+                [5, 2, 1, -1, -1, -1],
+                [-1, -1, -1, -1, -1, -1],
+                [0, 5, -1, -1, -1, -1],
+                [4, -1, -1, -1, -1, -1],
+            ],
+            dtype=torch.int64,
+        )
+        probs = torch.tensor(
+            [
+                [0.8, 0.2, 0.0, 0.0, 0.0, 0.0],
+                [0.5, 0.3, 0.2, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.6, 0.4, 0.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+            dtype=torch.float32,
+        )
+        tpe = torch.tensor([2, 1, 1, 1, 1, 2], dtype=torch.int64)
+
+        # Reference output (descending expert FP32 accumulation, matching TE moe_unpermute)
+        ref = torch.zeros((5, h), dtype=torch.bfloat16)
+        for r in range(5):
+            acc = torch.zeros((h,), dtype=torch.float32)
+            for e_id, p_val in sorted(
+                ((int(indices[r, k]), float(probs[r, k])) for k in range(6) if int(indices[r, k]) >= 0),
+                reverse=True,
+            ):
+                fc1 = torch.matmul(recv_x[r : r + 1].float(), w1_buf[e_id].float().t()).to(torch.bfloat16)[0].float()
+                act = (F.silu(fc1[:ffn]) * fc1[ffn:] * p_val).to(torch.bfloat16)
+                out2 = torch.matmul(act.unsqueeze(0).float(), w2_buf[e_id].float().t()).to(torch.bfloat16)[0].float()
+                acc = acc + out2
+            ref[r].copy_(acc.to(torch.bfloat16))
+
+        # Verify all 4 (rev1, rev2) layouts produce identical bit-exact results
+        for rev1, rev2 in ((False, False), (True, True), (True, False), (False, True)):
+            w1_list = [w1_buf[g - 1 - i] for i in range(g)] if rev1 else [w1_buf[i] for i in range(g)]
+            w2_list = [w2_buf[g - 1 - i] for i in range(g)] if rev2 else [w2_buf[i] for i in range(g)]
+            experts = _MockExperts(w1_list, w2_list)
+            cm = _DeepepManager(indices, probs, tpe)
+            moe = _MockMoE(experts, cm)
+            ctrl = install_deepgemm_experts(
+                moe,
+                grouped_linear_module=gl_mod,
+                gemm_fn=lambda *a, **kw: None,
+                masked_gemm_fn=_fake_masked_gemm,
+                te_grouped_mlp_cls=_MockExperts,
+                masked_eval=True,
+                direct_deepep=True,
+                configure_jit_cache=False,
+            )
+            try:
+                with torch.no_grad():
+                    got = ctrl.try_run_direct_deepep_masked_eval(moe, recv_x)
+                self.assertIsNotNone(got)
+                self.assertTrue(torch.equal(got.view(torch.int16), ref.view(torch.int16)))
+                self.assertEqual(ctrl.snapshot_counts()["eval.deepgemm_direct_deepep"], 1)
+
+                # Edge case: n_recv=0 -> empty [0, h]
+                cm_empty = _DeepepManager(
+                    torch.empty((0, 6), dtype=torch.int64),
+                    torch.empty((0, 6), dtype=torch.float32),
+                    torch.zeros((g,), dtype=torch.int64),
+                )
+                moe.token_dispatcher._comm_manager = cm_empty
+                with torch.no_grad():
+                    out_empty = ctrl.try_run_direct_deepep_masked_eval(
+                        moe, torch.empty((0, h), dtype=torch.bfloat16)
+                    )
+                self.assertIsNotNone(out_empty)
+                self.assertEqual(tuple(out_empty.shape), (0, h))
+
+                # Edge case: n_recv>0 but n_valid=0 -> exact zeros [3, h]
+                cm_zero = _DeepepManager(
+                    torch.full((3, 6), -1, dtype=torch.int64),
+                    torch.zeros((3, 6), dtype=torch.float32),
+                    torch.zeros((g,), dtype=torch.int64),
+                )
+                moe.token_dispatcher._comm_manager = cm_zero
+                with torch.no_grad():
+                    out_zero = ctrl.try_run_direct_deepep_masked_eval(
+                        moe, torch.randn((3, h), dtype=torch.bfloat16)
+                    )
+                self.assertIsNotNone(out_zero)
+                self.assertTrue(torch.equal(out_zero, torch.zeros((3, h), dtype=torch.bfloat16)))
+            finally:
+                ctrl.uninstall()
+
+        # Guard checks: invalid preconditions must return None (never silently corrupt)
+        experts = _MockExperts([w1_buf[i] for i in range(g)], [w2_buf[i] for i in range(g)])
+        moe = _MockMoE(experts, _DeepepManager(indices, probs, tpe))
+        ctrl = install_deepgemm_experts(
+            moe,
+            grouped_linear_module=gl_mod,
+            gemm_fn=lambda *a, **kw: None,
+            masked_gemm_fn=_fake_masked_gemm,
+            te_grouped_mlp_cls=_MockExperts,
+            masked_eval=True,
+            direct_deepep=True,
+            configure_jit_cache=False,
+        )
+        try:
+            with torch.no_grad():
+                # ROW_STATS=1 disables direct path
+                with patch.dict(os.environ, {"ROW_STATS": "1"}):
+                    self.assertIsNone(ctrl.try_run_direct_deepep_masked_eval(moe, recv_x))
+                # Unknown clamped activation returns None
+                experts.config.activation_func_clamp_value = 7.0
+                self.assertIsNone(ctrl.try_run_direct_deepep_masked_eval(moe, recv_x))
+                experts.config.activation_func_clamp_value = None
+
+                # Exact glm5_next ClampedSwiGLU (act_mode=2) succeeds with 0 bit diff; mismatched limit fails closed
+                class ClampedSwiGLU:
+                    __module__ = "slime_plugins.models.glm5_next.ops"
+
+                    def __init__(self, limit: float):
+                        self.limit = limit
+
+                    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+                        gate, up = x.float().chunk(2, dim=-1)
+                        return (F.silu(gate.clamp(max=self.limit)) * up.clamp(-self.limit, self.limit)).to(x.dtype)
+
+                experts.config.use_te_activation_func = True
+                experts.config.bias_activation_fusion = False
+                experts.config.activation_func_clamp_value = 10.0
+                experts.activation_func = ClampedSwiGLU(10.0)
+                ref_clamp = torch.zeros((5, h), dtype=torch.bfloat16)
+                for r in range(5):
+                    acc = torch.zeros((h,), dtype=torch.float32)
+                    for e_id, p_val in sorted(
+                        ((int(indices[r, k]), float(probs[r, k])) for k in range(6) if int(indices[r, k]) >= 0),
+                        reverse=True,
+                    ):
+                        fc1 = torch.matmul(recv_x[r : r + 1].float(), w1_buf[e_id].float().t()).to(torch.bfloat16)[0]
+                        act_bf16 = experts.activation_func(fc1)
+                        act = (act_bf16.float() * p_val).to(torch.bfloat16)
+                        out2 = torch.matmul(act.unsqueeze(0).float(), w2_buf[e_id].float().t()).to(torch.bfloat16)[0].float()
+                        acc = acc + out2
+                    ref_clamp[r].copy_(acc.to(torch.bfloat16))
+                got_clamp = ctrl.try_run_direct_deepep_masked_eval(moe, recv_x)
+                self.assertIsNotNone(got_clamp)
+                self.assertTrue(torch.equal(got_clamp.view(torch.int16), ref_clamp.view(torch.int16)))
+                # Mismatched clamp_val vs limit fails closed
+                experts.config.activation_func_clamp_value = 7.0
+                self.assertIsNone(ctrl.try_run_direct_deepep_masked_eval(moe, recv_x))
+                # Restore original unclamped config
+                experts.config.use_te_activation_func = False
+                experts.config.bias_activation_fusion = True
+                experts.config.activation_func_clamp_value = None
+                experts.activation_func = F.silu
+                # permute_fusion=False returns None
+                moe.token_dispatcher._comm_manager.permute_fusion = False
+                self.assertIsNone(ctrl.try_run_direct_deepep_masked_eval(moe, recv_x))
+                moe.token_dispatcher._comm_manager.permute_fusion = True
+                # router_dtype="fp64" returns None
+                moe.token_dispatcher._comm_manager.router_dtype = "fp64"
+                self.assertIsNone(ctrl.try_run_direct_deepep_masked_eval(moe, recv_x))
+                moe.token_dispatcher._comm_manager.router_dtype = "fp32"
+                # Training / grad enabled returns None
+                moe.training = True
+                self.assertIsNone(ctrl.try_run_direct_deepep_masked_eval(moe, recv_x))
+                moe.training = False
+            with torch.enable_grad():
+                self.assertIsNone(ctrl.try_run_direct_deepep_masked_eval(moe, recv_x))
+            # Weight swap invalidates _fast_weight_views immediately
+            with torch.no_grad():
+                before = ctrl.try_run_direct_deepep_masked_eval(moe, recv_x).clone()
+                w1_new = torch.randn_like(w1_buf) * 0.2
+                experts.linear_fc1._weights = [w1_new[i] for i in range(g)]
+                after = ctrl.try_run_direct_deepep_masked_eval(moe, recv_x)
+                self.assertFalse(torch.equal(before, after))
+        finally:
+            ctrl.uninstall()
+
 
 @unittest.skipUnless(_has_cuda_and_deep_gemm(), "CUDA + deep_gemm required for real masked GPU bit-exactness test")
 class TestStage2MaskedDeepGemmGPU(unittest.TestCase):
@@ -1517,6 +1771,215 @@ class TestStage2MaskedDeepGemmGPU(unittest.TestCase):
             self.assertFalse(torch.equal(before, after))
         finally:
             ctrl.uninstall()
+
+    def test_real_direct_deepep_vs_fused_permute_and_contiguous_zero_bit_diff(self):
+        import torch
+        import torch.nn.functional as F
+        import transformer_engine.pytorch as te
+        from megatron.core.fusions.fused_indices_converter import fused_indices_to_multihot
+        from megatron.core.transformer.moe.moe_utils import permute, unpermute
+
+        from megatron_kl0.kernels.deepgemm_moe import install_deepgemm_experts
+
+        device = torch.device("cuda:0")
+        g, h, ffn = 12, 256, 128
+        gl_mod = types.SimpleNamespace(general_grouped_gemm=lambda *a, **kw: None)
+
+        class _MockLin:
+            def __init__(self, weights):
+                self._weights = weights
+                self.apply_bias = False
+                self.fp8 = False
+                self.sequence_parallel = False
+
+            def _get_weight_tensors(self):
+                return self._weights
+
+            def forward(self, *a, **kw):
+                raise AssertionError("contiguous linear should not run on direct path")
+
+        class _MockExperts:
+            def __init__(self, w1, w2, *, act_kind: str):
+                self.training = False
+                self._with_fused_impl = False
+                self._use_grouped_tensor = False
+                self.offload_expert_fc1 = False
+                self.offload_moe_act = False
+                use_te_act = act_kind in ("te_swiglu", "glm5_clamped")
+                clamp_val = 10.0 if act_kind == "glm5_clamped" else None
+                self.config = types.SimpleNamespace(
+                    fp8=None,
+                    fp4=None,
+                    moe_apply_probs_on_input=False,
+                    use_te_activation_func=use_te_act,
+                    bias_activation_fusion=not use_te_act,
+                    gated_linear_unit=True,
+                    moe_mlp_glu_interleave_size=None,
+                    activation_func_fp8_input_store=False,
+                    activation_func_clamp_value=clamp_val,
+                    activation_func_tanh_clamp_scale=None,
+                    activation_func_tanh_clamp_scale_linear=None,
+                )
+                if act_kind == "te_swiglu":
+                    self.activation_func = te.ops.SwiGLU()
+                elif act_kind == "glm5_clamped":
+                    try:
+                        from slime_plugins.models.glm5_next.ops import ClampedSwiGLU
+                        self.activation_func = ClampedSwiGLU(self.config)
+                    except ImportError:
+                        class ClampedSwiGLU:
+                            __module__ = "slime_plugins.models.glm5_next.ops"
+
+                            def __init__(self, limit: float):
+                                self.limit = limit
+
+                            def __call__(self, x: torch.Tensor) -> torch.Tensor:
+                                gate, up = x.float().chunk(2, dim=-1)
+                                return (F.silu(gate.clamp(max=self.limit)) * up.clamp(-self.limit, self.limit)).to(
+                                    x.dtype
+                                )
+
+                        self.activation_func = ClampedSwiGLU(10.0)
+                else:
+                    self.activation_func = F.silu
+                self.linear_fc1 = _MockLin(w1)
+                self.linear_fc2 = _MockLin(w2)
+
+        class _DeepepManager:
+            def __init__(self, indices, probs, tpe):
+                self.dispatched_indices = indices
+                self.dispatched_probs = probs
+                self.tokens_per_expert = tpe
+                self.permute_fusion = True
+                self.router_dtype = "fp32"
+                self.config = types.SimpleNamespace(moe_router_padding_for_quantization=False)
+
+        class _MockMoE:
+            def __init__(self, experts, cm):
+                self.training = False
+                self.experts = experts
+                self.token_dispatcher = types.SimpleNamespace(_comm_manager=cm)
+
+            def modules(self):
+                return [self, self.experts]
+
+        gen = torch.Generator(device=device).manual_seed(2027)
+        w1_buf = (torch.randn(g, 2 * ffn, h, dtype=torch.bfloat16, device=device, generator=gen) * 0.05).contiguous()
+        w2_buf = (torch.randn(g, h, ffn, dtype=torch.bfloat16, device=device, generator=gen) * 0.05).contiguous()
+
+        for act_kind in ("fused_silu", "te_swiglu", "glm5_clamped"):
+            for topk in (8, 6):
+                n_recv = 40
+                recv_x = torch.randn((n_recv, h), dtype=torch.bfloat16, device=device, generator=gen)
+                indices = torch.full((n_recv, topk), -1, dtype=torch.int64, device=device)
+                probs = torch.zeros((n_recv, topk), dtype=torch.float32, device=device)
+                counts_cpu = [0] * g
+                for r in range(n_recv):
+                    k_cnt = 0 if r == 7 else (1 if r < 16 else (4 if r >= 32 else 3))
+                    es = torch.randperm(g, generator=gen, device=device)[:k_cnt]
+                    if k_cnt > 0:
+                        indices[r, :k_cnt] = es
+                        probs[r, :k_cnt] = torch.rand(k_cnt, device=device, generator=gen) * 2.5
+                        for e_id in es.tolist():
+                            counts_cpu[e_id] += 1
+                tpe_cpu = torch.tensor(counts_cpu, dtype=torch.int64)
+
+                w1_rev = [w1_buf[g - 1 - i] for i in range(g)]
+                w2_rev = [w2_buf[g - 1 - i] for i in range(g)]
+                experts = _MockExperts(w1_rev, w2_rev, act_kind=act_kind)
+                cm = _DeepepManager(indices, probs, tpe_cpu)
+                moe = _MockMoE(experts, cm)
+                ctrl = install_deepgemm_experts(
+                    moe,
+                    grouped_linear_module=gl_mod,
+                    te_grouped_mlp_cls=_MockExperts,
+                    masked_eval=True,
+                    direct_deepep=True,
+                    configure_jit_cache=False,
+                )
+                try:
+                    # Reference: fused_indices_to_multihot -> permute(fused=True) -> try_run_masked_eval_mlp -> unpermute(fused=True)
+                    rm, dp = fused_indices_to_multihot(indices, probs, g)
+                    tpe_gpu = rm.sum(dim=0)
+                    n_val = int(tpe_gpu.sum().item())
+                    perm_h, perm_p, rev_map, pad_off, _ = permute(
+                        recv_x, rm, probs=dp, num_out_tokens=n_val, fused=True, tokens_per_expert=tpe_gpu
+                    )
+                    with torch.no_grad():
+                        out_2d = ctrl.try_run_masked_eval_mlp(experts, perm_h, tpe_gpu, perm_p)
+                        self.assertIsNotNone(out_2d)
+                        ref = unpermute(
+                            out_2d, rev_map, restore_shape=recv_x.shape, routing_map=rm, fused=True, pad_offsets=pad_off
+                        )
+                        got = ctrl.try_run_direct_deepep_masked_eval(moe, recv_x)
+                    torch.cuda.synchronize(device)
+                    self.assertIsNotNone(got)
+                    diff = int((got.view(torch.uint16) != ref.view(torch.uint16)).sum().item())
+                    self.assertEqual(
+                        diff,
+                        0,
+                        f"Direct DeepEP mismatch (act_kind={act_kind}, topk={topk}): {diff} bit diffs",
+                    )
+                    self.assertGreater(ctrl.snapshot_counts().get("eval.deepgemm_direct_deepep", 0), 0)
+                finally:
+                    ctrl.uninstall()
+
+        # Non-associative FP32 accumulation order check: TE fused unpermute accumulates
+        # local experts in descending expert ID order (e_max -> ... -> e_min).
+        from megatron_kl0.kernels.deepgemm_moe import _get_triton_direct_deepep_ops
+
+        _, _, _, run_unpermute = _get_triton_direct_deepep_ops()
+
+        big = float(2**20)
+        small = float(2**-12)
+        h_na = 16
+        # Token 0: experts [0, 1, 2] -> values [+big, -big, +small] => desc ((0 + small) - big) + big = 0.0
+        # Token 1: experts [0, 1, 2] -> values [+small, +big, -big] => desc ((0 - big) + big) + small = small
+        # Token 2: experts [0, 1, 2, 3] -> [-0.0, -0.0, -0.0, -0.0] => +0.0 (init acc = +0.0)
+        idx_na = torch.tensor(
+            [[0, 1, 2, -1], [0, 1, 2, -1], [0, 1, 2, 3]],
+            dtype=torch.int64,
+            device=device,
+        )
+        probs_na = torch.ones_like(idx_na, dtype=torch.float32)
+        probs_na[idx_na < 0] = 0.0
+        rm_na, dp_na = fused_indices_to_multihot(idx_na, probs_na, 4)
+        tpe_na = rm_na.sum(dim=0)
+        dummy_x = torch.zeros((3, h_na), dtype=torch.bfloat16, device=device)
+        _, _, rev_na, pad_na, _ = permute(
+            dummy_x, rm_na, probs=dp_na, num_out_tokens=int(tpe_na.sum().item()), fused=True, tokens_per_expert=tpe_na
+        )
+        # Build y_3d[e, slot, :] and matching 2D rows (ordered by expert e=0..3, then token r=0..2)
+        y_3d = torch.zeros((4, 4, h_na), dtype=torch.bfloat16, device=device)
+        y_3d[0, 0] = big
+        y_3d[1, 0] = -big
+        y_3d[2, 0] = small
+        y_3d[0, 1] = small
+        y_3d[1, 1] = big
+        y_3d[2, 1] = -big
+        neg_zero = torch.tensor(-0.0, dtype=torch.bfloat16, device=device)
+        for e in range(4):
+            y_3d[e, 2] = neg_zero
+        rows_2d = []
+        for e in range(4):
+            for r in range(3):
+                if rm_na[r, e]:
+                    rows_2d.append(y_3d[e, r])
+        y_2d = torch.stack(rows_2d, dim=0)
+        ref_na = unpermute(y_2d, rev_na, restore_shape=(3, h_na), routing_map=rm_na, fused=True, pad_offsets=pad_na)
+        slot_id = torch.tensor(
+            [[0, 0, 0, -1], [1, 1, 1, -1], [2, 2, 2, 2]],
+            dtype=torch.int32,
+            device=device,
+        )
+        got_na = torch.empty((3, h_na), dtype=torch.bfloat16, device=device)
+        run_unpermute(y_3d, idx_na, slot_id, got_na, local_e=4, rev2=False)
+        torch.cuda.synchronize(device)
+        self.assertEqual(
+            int((got_na.view(torch.uint16) != ref_na.view(torch.uint16)).sum().item()),
+            0,
+            f"Non-associative unpermute order mismatch: got={got_na[:, 0].tolist()} ref={ref_na[:, 0].tolist()}",
+        )
 
 
 if __name__ == "__main__":
