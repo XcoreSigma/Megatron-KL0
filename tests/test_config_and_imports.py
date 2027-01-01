@@ -14,7 +14,10 @@ from megatron_kl0.config import (
     DEFAULT_MOE_DISPATCHER,
     DEFAULT_MOE_EXPERT_GEMM,
     KL0Config,
+    compute_cache_fingerprint,
     configure_deepgemm_jit_cache,
+    configure_kl0_caches,
+    extract_model_cache_signature,
 )
 
 
@@ -326,6 +329,140 @@ class TestConfigAndIntegrity(unittest.TestCase):
             with patch.dict(os.environ, {"MEGATRON_KL0_DEEPGEMM_CACHE_MODE": "bad"}, clear=False):
                 with self.assertRaisesRegex(ValueError, "MEGATRON_KL0_DEEPGEMM_CACHE_MODE"):
                     configure_deepgemm_jit_cache()
+
+    def test_kl0_multi_cache_fingerprint_isolation_and_reuse(self):
+        import json
+        import types
+
+        args_a = types.SimpleNamespace(
+            num_layers=8,
+            hidden_size=4096,
+            num_experts=128,
+            moe_router_topk=8,
+            expert_model_parallel_size=8,
+            bf16=True,
+        )
+        args_b = types.SimpleNamespace(
+            num_layers=16,
+            hidden_size=4096,
+            num_experts=128,
+            moe_router_topk=8,
+            expert_model_parallel_size=8,
+            bf16=True,
+        )
+        # Canonical num_moe_experts vs num_experts equivalence
+        model_a = types.SimpleNamespace(
+            config=types.SimpleNamespace(
+                num_layers=8,
+                hidden_size=4096,
+                num_moe_experts=128,
+                moe_router_topk=8,
+                expert_model_parallel_size=8,
+                bf16=True,
+            )
+        )
+        self.assertEqual(
+            extract_model_cache_signature(args=args_a),
+            extract_model_cache_signature(model=model_a),
+        )
+
+        fp_a1, _ = compute_cache_fingerprint(args=args_a, config=KL0Config())
+        fp_a2, _ = compute_cache_fingerprint(model=model_a, config=KL0Config())
+        fp_b, _ = compute_cache_fingerprint(args=args_b, config=KL0Config())
+        fp_ver, _ = compute_cache_fingerprint(
+            args=args_a,
+            config=KL0Config(),
+            versions_override={"triton": "9.9.9"},
+        )
+        self.assertEqual(fp_a1, fp_a2)
+        self.assertNotEqual(fp_a1, fp_b)
+        self.assertNotEqual(fp_a1, fp_ver)
+
+        # Kernel source mutation changes fingerprint
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_pkg = td_path / "pkg"
+            (fake_pkg / "kernels").mkdir(parents=True)
+            (fake_pkg / "kernels" / "deepgemm_moe.py").write_text("v1\n")
+            fp_src1, _ = compute_cache_fingerprint(args=args_a, pkg_root=fake_pkg)
+            (fake_pkg / "kernels" / "deepgemm_moe.py").write_text("v2\n")
+            fp_src2, _ = compute_cache_fingerprint(args=args_a, pkg_root=fake_pkg)
+            self.assertNotEqual(fp_src1, fp_src2)
+
+            # Reuse mode populates all 6 caches under <root>/<fingerprint>/ + manifest + lib stamp
+            cache_root = td_path / "reuse_root"
+            clean_keys = (
+                "MEGATRON_KL0_CACHE_MODE",
+                "MEGATRON_KL0_CACHE_ROOT",
+                "MEGATRON_KL0_DEEPGEMM_CACHE_MODE",
+                "TRITON_CACHE_DIR",
+                "TILELANG_CACHE_DIR",
+                "TILELANG_KERNEL_CACHE_USE_LIB_STAMP",
+                "DG_JIT_CACHE_DIR",
+                "SGLANG_DG_CACHE_DIR",
+                "CUDA_CACHE_PATH",
+                "TORCH_EXTENSIONS_DIR",
+                "TORCHINDUCTOR_CACHE_DIR",
+                "FLASHINFER_WORKSPACE_BASE",
+                "MEGATRON_KL0_KDA_CACHE_DIR",
+            )
+            with patch.dict(os.environ, {}, clear=False):
+                for k in clean_keys:
+                    os.environ.pop(k, None)
+                # Simulate transitive SGLang import hijacking TRITON/TILELANG/CUDA to ~/.cache/sglang/*
+                sglang_hijack = td_path / "fake_home" / ".cache" / "sglang"
+                os.environ["TRITON_CACHE_DIR"] = str(sglang_hijack / "triton")
+                os.environ["TILELANG_CACHE_DIR"] = str(sglang_hijack / "tilelang")
+                os.environ["CUDA_CACHE_PATH"] = str(sglang_hijack / "nv")
+                info_a = configure_kl0_caches(args=args_a, config=KL0Config(), cache_root=cache_root)
+                self.assertTrue(info_a["reusable"])
+                self.assertEqual(info_a["mode"], "explicit_reuse")
+                self.assertEqual(info_a["fingerprint"], fp_a1)
+                self.assertEqual(os.environ["TILELANG_KERNEL_CACHE_USE_LIB_STAMP"], "1")
+                self.assertEqual(os.environ["SGLANG_DG_CACHE_DIR"], os.environ["DG_JIT_CACHE_DIR"])
+                for sub in ("triton", "tilelang", "deepgemm", "cuda", "torch_ext", "inductor", "flashinfer", "kda"):
+                    self.assertTrue(Path(info_a["paths"][sub]).is_dir())
+                    self.assertTrue(str(info_a["paths"][sub]).startswith(str(cache_root / fp_a1)))
+                manifest = json.loads(Path(info_a["manifest"]).read_text())
+                self.assertEqual(manifest["fingerprint"], fp_a1)
+
+                # Different model gets a distinct fingerprinted directory
+                for k in clean_keys:
+                    os.environ.pop(k, None)
+                info_b = configure_kl0_caches(args=args_b, config=KL0Config(), cache_root=cache_root)
+                self.assertNotEqual(info_b["root"], info_a["root"])
+
+                # Isolated mode with empty explicit root succeeds; non-empty fails closed!
+                iso_empty = td_path / "iso_empty"
+                iso_empty.mkdir()
+                for k in clean_keys:
+                    os.environ.pop(k, None)
+                info_iso = configure_kl0_caches(
+                    args=args_a,
+                    cache_mode="isolated",
+                    cache_root=iso_empty,
+                )
+                self.assertFalse(info_iso["reusable"])
+                self.assertEqual(info_iso["mode"], "explicit_isolated")
+                # Now iso_empty contains <fp>, so a second isolated call on the same dir fails closed
+                with self.assertRaisesRegex(RuntimeError, "empty"):
+                    configure_kl0_caches(
+                        args=args_a,
+                        cache_mode="isolated",
+                        cache_root=iso_empty,
+                    )
+
+                # Isolated mode with unset cache_root creates a private 0o700 dir under isolated_root
+                iso_parent = td_path / "iso_parent"
+                for k in clean_keys:
+                    os.environ.pop(k, None)
+                info_priv = configure_kl0_caches(
+                    args=args_a,
+                    cache_mode="isolated",
+                    isolated_root=iso_parent,
+                )
+                self.assertFalse(info_priv["reusable"])
+                self.assertEqual(stat.S_IMODE(Path(info_priv["root"]).stat().st_mode), 0o700)
 
     def test_all_python_sources_parse_cleanly(self):
         repo_root = Path(__file__).resolve().parent.parent

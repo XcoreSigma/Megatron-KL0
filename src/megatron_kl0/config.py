@@ -2,10 +2,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import importlib.metadata
+import json
 import os
 from pathlib import Path
+import sys
 import tempfile
-from typing import Any
+import time
+from typing import Any, Mapping
 
 
 def parse_bool_env(name: str, default: bool = False) -> bool:
@@ -29,6 +34,7 @@ VALID_ROLLOUT_BACKENDS = ("seq", "batched_eager", "piecewise_graph", "native_tra
 VALID_MOE_DISPATCHERS = ("alltoall", "deepep")
 VALID_MOE_EXPERT_GEMMS = ("te", "deepgemm")
 VALID_DEEPGEMM_CACHE_MODES = ("reuse", "isolated")
+VALID_CACHE_MODES = ("reuse", "isolated")
 
 DEFAULT_MOE_DISPATCHER = "deepep"
 DEFAULT_MOE_EXPERT_GEMM = "deepgemm"
@@ -37,6 +43,42 @@ COMPAT_MOE_EXPERT_GEMM = "te"
 
 DEEPGEMM_CACHE_DIR_ENV = "DG_JIT_CACHE_DIR"
 DEEPGEMM_CACHE_MODE_ENV = "MEGATRON_KL0_DEEPGEMM_CACHE_MODE"
+KL0_CACHE_MODE_ENV = "MEGATRON_KL0_CACHE_MODE"
+KL0_CACHE_ROOT_ENV = "MEGATRON_KL0_CACHE_ROOT"
+KL0_KDA_CACHE_DIR_ENV = "MEGATRON_KL0_KDA_CACHE_DIR"
+KL0_LEADER_PRECOMPILE_ENV = "MEGATRON_KL0_LEADER_PRECOMPILE"
+
+_MANAGED_CACHE_SUBSYSTEMS = (
+    ("triton", "TRITON_CACHE_DIR"),
+    ("tilelang", "TILELANG_CACHE_DIR"),
+    ("deepgemm", DEEPGEMM_CACHE_DIR_ENV),
+    ("cuda", "CUDA_CACHE_PATH"),
+    ("torch_ext", "TORCH_EXTENSIONS_DIR"),
+    ("inductor", "TORCHINDUCTOR_CACHE_DIR"),
+    ("flashinfer", "FLASHINFER_WORKSPACE_BASE"),
+    ("kda", KL0_KDA_CACHE_DIR_ENV),
+)
+
+
+def _is_transitive_sglang_cache_path(raw: str) -> bool:
+    """Detect SGLang's transitive import-time cache defaults (~/.cache/sglang/*)."""
+    if not raw:
+        return False
+    parts = Path(raw).expanduser().parts
+    for i in range(len(parts) - 1):
+        if parts[i] == ".cache" and parts[i + 1] == "sglang":
+            return True
+    return False
+
+_FINGERPRINT_KERNEL_FILES = (
+    "kernels/deepgemm_moe.py",
+    "kernels/fast_dsa.py",
+    "kernels/fast_mhc.py",
+    "kernels/det_logprob.py",
+    "kernels/persistent_bwd.py",
+    "kernels/persistent_dsa.py",
+    "kernels/causal_kda.py",
+)
 
 
 def normalize_rollout_backend(raw: str) -> str:
@@ -170,6 +212,349 @@ def configure_deepgemm_jit_cache(
         "path": str(target),
         "mode": resolved_mode,
         "reusable": reusable,
+    }
+
+
+def _safe_pkg_version(pkg_name: str, *, module_name: str | None = None) -> str:
+    mod_name = module_name or pkg_name
+    mod = sys.modules.get(mod_name)
+    if mod is not None:
+        ver = getattr(mod, "__version__", None)
+        if ver:
+            return str(ver)
+    try:
+        return str(importlib.metadata.version(pkg_name))
+    except Exception:
+        return "missing"
+
+
+def _detect_sm_arch() -> str:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability()
+            return f"sm_{major}{minor}"
+    except Exception:
+        pass
+    return "cpu"
+
+
+def _hash_kernel_sources(pkg_root: Path | None = None) -> dict[str, str]:
+    root = pkg_root if pkg_root is not None else Path(__file__).resolve().parent
+    hashes: dict[str, str] = {}
+    for rel in _FINGERPRINT_KERNEL_FILES:
+        fpath = root / rel
+        if fpath.is_file():
+            hashes[rel] = hashlib.sha256(fpath.read_bytes()).hexdigest()[:16]
+        else:
+            hashes[rel] = "missing"
+    return hashes
+
+
+def extract_model_cache_signature(
+    model: Any = None,
+    args: Any = None,
+    config: "KL0Config | None" = None,
+) -> dict[str, Any]:
+    """Extract a deterministic, JSON-serializable model/runtime signature for cache isolation.
+
+    Different model shapes, precision tiers, EP/TP layouts, or activation clamp values
+    produce distinct signatures so caches never collide across models or configs.
+    """
+    sig: dict[str, Any] = {}
+    m_cfg = getattr(model, "config", None) if model is not None else None
+    keys = (
+        "num_layers",
+        "hidden_size",
+        "ffn_hidden_size",
+        "moe_ffn_hidden_size",
+        "num_attention_heads",
+        "num_query_groups",
+        "kv_channels",
+        "num_moe_experts",
+        "num_experts",
+        "moe_router_topk",
+        "expert_model_parallel_size",
+        "tensor_model_parallel_size",
+        "pipeline_model_parallel_size",
+        "bf16",
+        "fp16",
+        "fp8",
+        "dsa_topk",
+        "index_n_heads",
+        "index_head_dim",
+        "qk_head_dim",
+        "qk_pos_emb_head_dim",
+        "v_head_dim",
+    )
+    for key in keys:
+        val = getattr(m_cfg, key, None) if m_cfg is not None else None
+        if val is None and args is not None:
+            val = getattr(args, key, None)
+        if isinstance(val, (bool, int, float, str)):
+            sig[key] = val
+    # Canonicalize num_moe_experts / num_experts so args and model.config yield identical signatures.
+    n_exp = sig.pop("num_moe_experts", None)
+    if n_exp is not None and "num_experts" not in sig:
+        sig["num_experts"] = n_exp
+    if config is not None:
+        sig["kl0_dsa_backward"] = config.dsa_backward
+        sig["kl0_persistent_threads"] = config.persistent_threads
+        sig["kl0_moe_expert_gemm"] = config.moe_expert_gemm
+        sig["kl0_moe_dispatcher"] = config.moe_dispatcher
+        sig["kl0_pin_fla_autotune"] = config.pin_fla_autotune
+    return sig
+
+
+def compute_cache_fingerprint(
+    *,
+    model: Any = None,
+    args: Any = None,
+    config: "KL0Config | None" = None,
+    extra: Mapping[str, Any] | None = None,
+    pkg_root: Path | None = None,
+    versions_override: Mapping[str, str] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Compute a deterministic 16-hex-char cache fingerprint covering stack, kernels, and model."""
+    torch_ver = "missing"
+    cuda_ver = "none"
+    try:
+        import torch
+
+        torch_ver = str(getattr(torch, "__version__", "unknown"))
+        cuda_ver = str(getattr(getattr(torch, "version", None), "cuda", None) or "none")
+    except Exception:
+        pass
+
+    versions: dict[str, str] = {
+        "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "torch": torch_ver,
+        "torch_cuda": cuda_ver,
+        "sm_arch": _detect_sm_arch(),
+        "triton": _safe_pkg_version("triton"),
+        "tilelang": _safe_pkg_version("tilelang"),
+        "deep_gemm": _safe_pkg_version("deep_gemm"),
+        "fla": _safe_pkg_version("flash-linear-attention", module_name="fla"),
+        "megatron_kl0": _safe_pkg_version("megatron-kl0", module_name="megatron_kl0"),
+    }
+    if versions_override:
+        for k, v in versions_override.items():
+            versions[str(k)] = str(v)
+
+    details: dict[str, Any] = {
+        "schema": 1,
+        "versions": versions,
+        "kernel_hashes": _hash_kernel_sources(pkg_root=pkg_root),
+        "model_signature": extract_model_cache_signature(model=model, args=args, config=config),
+    }
+    if extra:
+        details["extra"] = dict(extra)
+    canonical = json.dumps(details, sort_keys=True, separators=(",", ":"), default=str)
+    fp = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return fp, details
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, sort_keys=True, indent=2, default=str) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _broadcast_path_if_distributed(path_str: str | None) -> str | None:
+    try:
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized():
+            box = [path_str]
+            dist.broadcast_object_list(box, src=0)
+            return box[0]
+    except Exception:
+        pass
+    return path_str
+
+
+def configure_kl0_caches(
+    *,
+    model: Any = None,
+    args: Any = None,
+    config: "KL0Config | None" = None,
+    cache_mode: str | None = None,
+    cache_root: str | Path | None = None,
+    isolated_root: str | Path | None = None,
+    respect_explicit_env: bool = True,
+    set_env: bool = True,
+    extra_fingerprint: Mapping[str, Any] | None = None,
+    versions_override: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Configure fingerprinted multi-subsystem JIT caches (Triton, TileLang, DeepGEMM, CUDA, Torch, KDA).
+
+    - ``MEGATRON_KL0_CACHE_MODE=reuse`` (default): stores caches under
+      ``<cache_root>/<fingerprint>/{triton,tilelang,deepgemm,cuda,torch_ext,kda}``.
+      When ``respect_explicit_env=True``, explicitly pre-set per-subsystem env vars
+      (e.g. ``DG_JIT_CACHE_DIR``, ``TRITON_CACHE_DIR``) are preserved; unset ones are
+      bound to the fingerprinted directory.
+    - ``MEGATRON_KL0_CACHE_MODE=isolated``: allocates a fresh private ``0700`` directory
+      (broadcast across ranks when ``torch.distributed`` is initialized so local ranks
+      share the run's isolated cache without leaking across runs) or validates that an
+      explicit ``cache_root`` is empty (failing closed if non-empty), and binds all 6
+      cache env vars into it.
+    - Always sets ``TILELANG_KERNEL_CACHE_USE_LIB_STAMP=1`` and keeps
+      ``SGLANG_DG_CACHE_DIR == DG_JIT_CACHE_DIR``.
+    """
+    raw_mode = cache_mode if cache_mode is not None else os.getenv(KL0_CACHE_MODE_ENV, "reuse")
+    mode = raw_mode.strip().lower() or "reuse"
+    if mode not in VALID_CACHE_MODES:
+        raise ValueError(
+            f"Unsupported {KL0_CACHE_MODE_ENV}: {raw_mode!r} (expected one of {VALID_CACHE_MODES})"
+        )
+
+    fingerprint, fp_details = compute_cache_fingerprint(
+        model=model,
+        args=args,
+        config=config,
+        extra=extra_fingerprint,
+        versions_override=versions_override,
+    )
+
+    explicit_root_raw = (
+        str(cache_root).strip()
+        if cache_root is not None
+        else os.getenv(KL0_CACHE_ROOT_ENV, "").strip()
+    )
+
+    is_rank0 = True
+    try:
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized():
+            is_rank0 = dist.get_rank() == 0
+    except Exception:
+        pass
+
+    if mode == "isolated":
+        if explicit_root_raw:
+            base = _ensure_writable_dir(Path(explicit_root_raw), label=KL0_CACHE_ROOT_ENV)
+            validated: str | None = None
+            if is_rank0:
+                existing = [
+                    p
+                    for p in base.iterdir()
+                    if not p.name.startswith(".megatron_kl0_probe_") and p.name != "cache_manifest.json"
+                ]
+                if existing:
+                    raise RuntimeError(
+                        f"{KL0_CACHE_MODE_ENV}=isolated requires an empty {KL0_CACHE_ROOT_ENV}, "
+                        f"but {base} already contains {len(existing)} entry(ies). "
+                        "Use a fresh directory, unset MEGATRON_KL0_CACHE_ROOT, or use reuse mode."
+                    )
+                validated = str(base / fingerprint)
+            shared_iso = _broadcast_path_if_distributed(validated)
+            assert shared_iso is not None
+            fp_root = Path(shared_iso)
+            resolved_mode = "explicit_isolated"
+        else:
+            created: str | None = None
+            if is_rank0:
+                parent = None
+                if isolated_root is not None:
+                    parent = str(_ensure_writable_dir(Path(isolated_root), label="KL0 isolated cache root"))
+                tmp_dir = Path(tempfile.mkdtemp(prefix=f"megatron-kl0-cache-{fingerprint[:8]}-", dir=parent))
+                os.chmod(tmp_dir, 0o700)
+                created = str(tmp_dir)
+            shared_tmp = _broadcast_path_if_distributed(created)
+            assert shared_tmp is not None
+            fp_root = Path(shared_tmp)
+            resolved_mode = "isolated"
+        reusable = False
+    else:
+        if explicit_root_raw:
+            base = _ensure_writable_dir(Path(explicit_root_raw), label=KL0_CACHE_ROOT_ENV)
+            resolved_mode = "explicit_reuse"
+        else:
+            xdg = os.getenv("XDG_CACHE_HOME", "").strip()
+            base_cache = Path(xdg) if xdg else (Path.home() / ".cache")
+            base = _ensure_writable_dir(
+                base_cache / "megatron-kl0" / "caches",
+                label="Default KL0 fingerprinted cache root",
+            )
+            resolved_mode = "default_reuse"
+        fp_root = _ensure_writable_dir(base / fingerprint, label="KL0 fingerprinted cache dir")
+        reusable = True
+
+    fp_root.mkdir(parents=True, exist_ok=True)
+    legacy_dg_isolated = (
+        mode == "reuse"
+        and os.getenv(DEEPGEMM_CACHE_MODE_ENV, "").strip().lower() == "isolated"
+    )
+    paths: dict[str, str] = {}
+    sources: dict[str, str] = {}
+    for sub_name, env_key in _MANAGED_CACHE_SUBSYSTEMS:
+        if sub_name == "deepgemm" and legacy_dg_isolated:
+            existing_val = os.getenv(env_key, "").strip()
+            paths[sub_name] = existing_val
+            sources[sub_name] = "deferred_deepgemm_isolated"
+            continue
+        existing_val = os.getenv(env_key, "").strip()
+        if (
+            mode == "reuse"
+            and respect_explicit_env
+            and existing_val
+            and not _is_transitive_sglang_cache_path(existing_val)
+        ):
+            sub_dir = _ensure_writable_dir(Path(existing_val), label=env_key)
+            src_kind = "explicit_env"
+        else:
+            sub_dir = _ensure_writable_dir(fp_root / sub_name, label=f"KL0 {sub_name} cache")
+            src_kind = resolved_mode
+        paths[sub_name] = str(sub_dir)
+        sources[sub_name] = src_kind
+        if set_env:
+            os.environ[env_key] = str(sub_dir)
+
+    if set_env:
+        if not legacy_dg_isolated and paths.get("deepgemm"):
+            os.environ["SGLANG_DG_CACHE_DIR"] = paths["deepgemm"]
+        os.environ["TILELANG_KERNEL_CACHE_USE_LIB_STAMP"] = "1"
+        if mode == "isolated":
+            os.environ[DEEPGEMM_CACHE_MODE_ENV] = "reuse"
+
+    manifest_path = fp_root / "cache_manifest.json"
+    if is_rank0 or not manifest_path.exists():
+        try:
+            _atomic_write_json(
+                manifest_path,
+                {
+                    "fingerprint": fingerprint,
+                    "mode": resolved_mode,
+                    "reusable": reusable,
+                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "paths": paths,
+                    "details": fp_details,
+                },
+            )
+        except OSError:
+            pass
+
+    return {
+        "fingerprint": fingerprint,
+        "mode": resolved_mode,
+        "reusable": reusable,
+        "root": str(fp_root),
+        "paths": paths,
+        "sources": sources,
+        "manifest": str(manifest_path),
+        "details": fp_details,
     }
 
 

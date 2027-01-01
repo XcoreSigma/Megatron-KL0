@@ -97,15 +97,22 @@ def init_runtime(
     local_rank = int(os.environ["LOCAL_RANK"])
     run_dir = Path(os.environ["RUN_DIR"])
     run_dir.mkdir(parents=True, exist_ok=True)
-    torch.cuda.set_device(local_rank)
-    frac = mem_fraction if mem_fraction is not None else (0.10 if parse_bool_env("NARROW", False) else 0.62)
-    torch.cuda.set_per_process_memory_fraction(frac)
 
     args = parse_args()
     args.rank = rank
     args.local_rank = local_rank
     if require_deterministic:
         assert args.deterministic_mode, "KL0 runtime requires --deterministic-mode"
+
+    # Bind fingerprinted reusable JIT caches before CUDA context init and model build.
+    from megatron_kl0.config import KL0_CACHE_MODE_ENV, KL0Config, configure_kl0_caches
+
+    if os.getenv(KL0_CACHE_MODE_ENV, "reuse").strip().lower() != "isolated":
+        configure_kl0_caches(args=args, config=KL0Config.from_env())
+
+    torch.cuda.set_device(local_rank)
+    frac = mem_fraction if mem_fraction is not None else (0.10 if parse_bool_env("NARROW", False) else 0.62)
+    torch.cuda.set_per_process_memory_fraction(frac)
 
     dist.init_process_group("nccl", device_id=torch.device("cuda", local_rank))
     initialize.init(args)

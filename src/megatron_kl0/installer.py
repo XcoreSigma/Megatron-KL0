@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 from typing import Any, Callable, Optional
 
-from megatron_kl0.config import KL0Config
+from megatron_kl0.config import KL0Config, configure_kl0_caches
 from megatron_kl0.integrations import glm5
 from megatron_kl0.integrations.megatron import get_te_grouped_mlp_cls
 from megatron_kl0.patch_registry import InstallReport, PatchRegistry
@@ -85,6 +85,15 @@ def install_kl0(
         installed["moe_dispatcher"] = cfg.moe_dispatcher
         installed["moe_dispatcher_verified"] = dispatcher_info
 
+        isolated_cache_root = Path(kda_cache_dir).parent if kda_cache_dir is not None else None
+        kl0_cache_info = configure_kl0_caches(
+            model=model,
+            args=args,
+            config=cfg,
+            isolated_root=isolated_cache_root,
+        )
+        installed["kl0_cache"] = kl0_cache_info
+
         if cfg.disable_bf16_reduced_precision:
             prev_bf16_red = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
             torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
@@ -118,7 +127,13 @@ def install_kl0(
         if cfg.causal_kda:
             from megatron_kl0.kernels import causal_kda
 
-            target_dir = Path(kda_cache_dir) if kda_cache_dir is not None else Path.cwd() / ".kda_cache"
+            kda_env_dir = kl0_cache_info.get("paths", {}).get("kda", "")
+            if kda_env_dir:
+                target_dir = Path(kda_env_dir)
+            elif kda_cache_dir is not None:
+                target_dir = Path(kda_cache_dir)
+            else:
+                target_dir = Path.cwd() / ".kda_cache"
             target_dir.mkdir(parents=True, exist_ok=True)
             causal_kda.install(target_dir)
             registry.record_callback("causal_kda", causal_kda.uninstall)
@@ -267,6 +282,10 @@ def install_kl0(
             "graph_decode.cache",
             lambda m=model: _clear_graph_decoder_cache_if_loaded(m),
         )
+
+        from megatron_kl0.kernels.cache_warmup import precompile_kl0_kernels
+
+        installed["precompile_stats"] = precompile_kl0_kernels(model, cfg)
     except Exception:
         registry.uninstall()
         raise

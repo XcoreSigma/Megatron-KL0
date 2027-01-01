@@ -4,8 +4,10 @@ Eliminates FLA safe_gate prefix-length dependence by switching to the causal
 token-parallel diagonal block path with compile-time BK=128 specialization.
 """
 import importlib.util
+import os
 from pathlib import Path
 import sys
+import tempfile
 
 from megatron_kl0.integrations import glm5
 
@@ -43,7 +45,25 @@ def install(directory: Path):
     original = "BK: tl.constexpr = triton.next_power_of_2(K)"
     assert src.count(original) == 1
     local = directory / "causal_head128.py"
-    local.write_text(src.replace(original, "tl.static_assert(K == 128)\n    BK: tl.constexpr = 128"))
+    patched = src.replace(original, "tl.static_assert(K == 128)\n    BK: tl.constexpr = 128")
+    need_write = True
+    if local.is_file():
+        try:
+            need_write = local.read_text(encoding="utf-8") != patched
+        except OSError:
+            need_write = True
+    if need_write:
+        fd, tmp_name = tempfile.mkstemp(prefix=".causal_head128_", suffix=".py", dir=str(directory))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(patched)
+            os.replace(tmp_name, local)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
     spec = importlib.util.spec_from_file_location("causal_head128", local)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
