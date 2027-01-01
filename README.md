@@ -182,20 +182,38 @@ Both switches work independently and honor single-flag overrides:
   Set `MEGATRON_KL0_DEEPGEMM_MASKED_MAX_TOKENS` to lower the threshold or
   `MEGATRON_KL0_DEEPGEMM_MASKED_EVAL=0` to use contiguous GEMM throughout.
   Use `MOE_EXPERT_GEMM=te` for `native_train` or when DeepGEMM is unavailable.
-- **Piecewise MoE static sub-graph capture (`MEGATRON_KL0_GRAPH_MOE_STATIC=1`)**:
+- **Direct DeepEP Masked MoE (`MEGATRON_KL0_DEEPGEMM_DIRECT_DEEPEP=1`, default)**:
+  On eligible regular DeepEP eval batches (`n_valid <= 256`), bypasses
+  `fused_indices_to_multihot` and TE `permute`/`unpermute` by scattering
+  dispatched tokens directly into 3D masked DeepGEMM buffers, applying bit-exact
+  FP32 SwiGLU / TE SwiGLU / GLM-5.3 `ClampedSwiGLU`, and unpermuting in
+  descending local-expert order to match TE `moe_unpermute` bit-for-bit. Check
+  `eval.deepgemm_direct_deepep` in `moe_backend_counts` to verify hits. Regular
+  DeepEP is always retained (Low-Latency DeepEP is never used). Set
+  `MEGATRON_KL0_DEEPGEMM_DIRECT_DEEPEP=0` to revert to 2D masked DeepGEMM.
+- **Piecewise MoE static sub-graph & graphed DSA MLA (`MEGATRON_KL0_GRAPH_MOE_STATIC=1`, `MEGATRON_KL0_GRAPH_DSA_MLA=1`, defaults)**:
   In `PiecewiseGraphDecoder`, static-shape MoE sub-steps (`shared_experts_compute`,
-  `route`, and post-combine `shared_expert_output` addition) are captured inside
-  the surrounding body CUDA graphs, leaving only dynamic EP dispatch, routed
-  expert compute, and combine eager. Set `MEGATRON_KL0_GRAPH_MOE_STATIC=0` to
-  revert to unsplit eager `MoELayer.forward`.
-- **DeepGEMM JIT cache management**: DeepGEMM compiles kernels lazily as expert
-  load shapes appear. By default (`MEGATRON_KL0_DEEPGEMM_CACHE_MODE=reuse`),
-  `configure_deepgemm_jit_cache()` respects a user-provided writable
-  `DG_JIT_CACHE_DIR` or prepares a reusable per-user cache under
-  `${XDG_CACHE_HOME:-~/.cache}/megatron-kl0/deepgemm_jit` so subsequent runs
-  reuse compiled CUBINs across processes. For clean cold-start audits or
-  benchmarks, set `MEGATRON_KL0_DEEPGEMM_CACHE_MODE=isolated` (and optionally an
-  empty `DG_JIT_CACHE_DIR`; non-empty directories are rejected in isolated mode).
+  `route`, and post-combine `shared_expert_output` addition) and DSA MLA
+  forward (via zero-allocation `append_token_decode`, `select_indices_into`,
+  and `mla_decode_forward_into`) are captured inside the body CUDA graphs,
+  leaving only dynamic EP dispatch, routed expert compute, and combine eager.
+  Set either flag to `0` to disable independently.
+- **Fingerprinted multi-subsystem JIT cache & leader precompile**:
+  `configure_kl0_caches()` binds Triton (`TRITON_CACHE_DIR`), TileLang
+  (`TILELANG_CACHE_DIR`, with `TILELANG_KERNEL_CACHE_USE_LIB_STAMP=1`),
+  DeepGEMM (`DG_JIT_CACHE_DIR` mirrored to `SGLANG_DG_CACHE_DIR`), CUDA PTX
+  (`CUDA_CACHE_PATH`), Torch extensions (`TORCH_EXTENSIONS_DIR`), TorchInductor
+  (`TORCHINDUCTOR_CACHE_DIR`), FlashInfer (`FLASHINFER_WORKSPACE_BASE`), and
+  atomic KDA (`MEGATRON_KL0_KDA_CACHE_DIR`) under
+  `<MEGATRON_KL0_CACHE_ROOT>/<fingerprint>/` keyed by stack versions, kernel
+  source hashes, and canonical model signature, while guarding against
+  transitive SGLang `~/.cache/sglang/*` hijacking. Use
+  `MEGATRON_KL0_CACHE_MODE=reuse` (default) for cross-run reuse, or
+  `MEGATRON_KL0_CACHE_MODE=isolated` for fail-closed cold-start audits (non-empty
+  explicit roots are rejected). `MEGATRON_KL0_LEADER_PRECOMPILE=1` (default)
+  compiles DeepGEMM grouped kernels on local rank 0 before a barrier and
+  reports explicit `precompile_ms` and `barrier_ms` telemetry. Legacy
+  `MEGATRON_KL0_DEEPGEMM_CACHE_MODE=isolated` remains supported.
 - **Reproducibility note**: Keep the same dispatcher when reproducing a previous
   sampling trajectory. Switching between `alltoall` and `deepep` changes the
   expert dispatch/combine reduction order and can produce a different sampled
