@@ -1482,10 +1482,12 @@ class TestStage2MaskedAndGraphMoEStaticCPU(unittest.TestCase):
                 acc = acc + out2
             ref[r].copy_(acc.to(torch.bfloat16))
 
+        w1_buf_rev = w1_buf.flip(0).contiguous()
+        w2_buf_rev = w2_buf.flip(0).contiguous()
         # Verify all 4 (rev1, rev2) layouts produce identical bit-exact results
         for rev1, rev2 in ((False, False), (True, True), (True, False), (False, True)):
-            w1_list = [w1_buf[g - 1 - i] for i in range(g)] if rev1 else [w1_buf[i] for i in range(g)]
-            w2_list = [w2_buf[g - 1 - i] for i in range(g)] if rev2 else [w2_buf[i] for i in range(g)]
+            w1_list = [w1_buf_rev[g - 1 - i] for i in range(g)] if rev1 else [w1_buf[i] for i in range(g)]
+            w2_list = [w2_buf_rev[g - 1 - i] for i in range(g)] if rev2 else [w2_buf[i] for i in range(g)]
             experts = _MockExperts(w1_list, w2_list)
             cm = _DeepepManager(indices, probs, tpe)
             moe = _MockMoE(experts, cm)
