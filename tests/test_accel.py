@@ -90,6 +90,75 @@ class TestSparseLayout(unittest.TestCase):
         self.assertLess((lp_batch.squeeze(-1).double() - lp_ref).abs().max().item(), 1e-5)
         self.assertLess((grad_triton.double() - logits_ref.grad).abs().max().item(), 1e-5)
 
+    @unittest.skipUnless(
+        torch is not None and triton is not None and torch.cuda.is_available(),
+        "requires CUDA + Triton",
+    )
+    def test_fast_dsa_select_indices_into_and_append_gpu(self):
+        from megatron_kl0.kernels import fast_dsa
+
+        torch.manual_seed(123)
+        dev = torch.device("cuda")
+        B, pool_size, topk = 8, 4, 2048
+        width = (topk + pool_size - 1 + 63) // 64 * 64
+
+        # 1. Uniform cases: groups=0, groups<topk//pool, groups>topk//pool, exact ties
+        for end in (1, 3, 4, 15, 64, 513, 2500):
+            groups = end // pool_size
+            scores = torch.randn((B, groups), device=dev, dtype=torch.float32)
+            if groups >= 4:
+                scores[:, 1] = scores[:, 0]  # Force exact tie to verify stable argsort order
+            pos = torch.full((B,), end, dtype=torch.long, device=dev)
+            ref = fast_dsa.select_indices_from_scores(scores.clone(), pos, pool_size, topk)
+            out_buf = torch.full((B, 1, 1, width), -7, dtype=torch.int32, device=dev)
+            fast_dsa.select_indices_from_scores_into(
+                scores.clone(), None, pool_size, topk, out_buf, uniform_end=end
+            )
+            self.assertTrue(
+                torch.equal(out_buf[:, 0, 0], ref[:, 0]),
+                f"Uniform select_indices_from_scores_into mismatch for end={end}",
+            )
+
+        # 2. Heterogeneous lengths including inactive dummy slot (pos=1) and varying complete counts
+        lens = [1, 3, 4, 19, 100, 512, 2051, 2600]
+        max_g = max(lens) // pool_size
+        scores = torch.randn((B, max_g), device=dev, dtype=torch.float32)
+        scores[:, 2] = scores[:, 0]
+        pos = torch.tensor(lens, dtype=torch.long, device=dev)
+        ref = fast_dsa.select_indices_from_scores(scores.clone(), pos, pool_size, topk)
+        out_buf = torch.full((B, 1, 1, width), -7, dtype=torch.int32, device=dev)
+        fast_dsa.select_indices_from_scores_into(scores.clone(), pos, pool_size, topk, out_buf)
+        self.assertTrue(torch.equal(out_buf[:, 0, 0], ref[:, 0]))
+
+        # 3. Fused uniform & hetero DSA append bit-exactness
+        kv_buf = torch.zeros((B, 64, 1, 576), dtype=torch.bfloat16, device=dev)
+        ik_buf = torch.zeros((B, 64, 128), dtype=torch.bfloat16, device=dev)
+        g_buf = torch.zeros((B, 64, 1), dtype=torch.bfloat16, device=dev)
+        kv_new = torch.randn((B, 576), dtype=torch.bfloat16, device=dev)
+        ik_new = torch.randn((B, 128), dtype=torch.bfloat16, device=dev)
+        g_new = torch.randn((B, 1), dtype=torch.bfloat16, device=dev)
+
+        fast_dsa.dsa_append_uniform(kv_buf, ik_buf, g_buf, kv_new, ik_new, g_new, 17)
+        self.assertTrue(torch.equal(kv_buf[:, 17, 0], kv_new))
+        self.assertTrue(torch.equal(ik_buf[:, 17], ik_new))
+        self.assertTrue(torch.equal(g_buf[:, 17], g_new))
+
+        act_idx = torch.tensor([1, 3, 6], dtype=torch.long, device=dev)
+        act_l = torch.tensor([5, 22, 41], dtype=torch.long, device=dev)
+        fast_dsa.dsa_append_hetero(kv_buf, ik_buf, g_buf, kv_new, ik_new, g_new, act_idx, act_l)
+        self.assertTrue(torch.equal(kv_buf[act_idx, act_l, 0], kv_new[act_idx]))
+        self.assertTrue(torch.equal(ik_buf[act_idx, act_l], ik_new[act_idx]))
+        self.assertTrue(torch.equal(g_buf[act_idx, act_l], g_new[act_idx]))
+
+        # 4. Pre-allocated out= buffer for triton_indexer_scores
+        q = torch.randn((B, 1, 32, 128), dtype=torch.bfloat16, device=dev)
+        k = torch.randn((B, 32, 128), dtype=torch.bfloat16, device=dev)
+        w = torch.randn((B, 1, 32), dtype=torch.float32, device=dev)
+        s_ref = fast_dsa.triton_indexer_scores(q, k, w, 19)
+        s_buf = torch.empty((B, 1, 32), dtype=torch.float32, device=dev)
+        s_got = fast_dsa.triton_indexer_scores(q, k, w, 19, out=s_buf[:, :, :19])
+        self.assertTrue(torch.equal(s_got.view(torch.int32), s_ref.view(torch.int32)))
+
 
 if __name__ == "__main__":
     unittest.main()

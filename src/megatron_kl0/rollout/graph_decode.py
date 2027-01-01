@@ -23,7 +23,7 @@ from torch.nn import functional as F
 from megatron_kl0.config import parse_bool_env
 from megatron_kl0.determinism.tiled import get_raw_forward
 from megatron_kl0.integrations import glm5
-from megatron_kl0.kernels.fast_dsa import select_indices_from_scores, triton_indexer_scores
+from megatron_kl0.kernels import fast_dsa
 from megatron_kl0.rollout.cache import dsa_cache
 from megatron_kl0.rollout.cache.batched_cache_v2 import BatchedDualRolloutV2, _uniform_cu, _uniform_cu_cpu
 from megatron_kl0.rollout.cache.kda_cache import BLOCK, finish as kda_finish
@@ -128,6 +128,7 @@ class PiecewiseGraphDecoder:
         *,
         mask_dummy: bool | None = None,
         graph_moe_static: bool | None = None,
+        graph_dsa_mla: bool | None = None,
     ):
         g5n_attn = glm5.get_glm5_attention_module()
 
@@ -145,6 +146,11 @@ class PiecewiseGraphDecoder:
             parse_bool_env("MEGATRON_KL0_GRAPH_MOE_STATIC", True)
             if graph_moe_static is None
             else bool(graph_moe_static)
+        )
+        self._graph_dsa_mla = (
+            parse_bool_env("MEGATRON_KL0_GRAPH_DSA_MLA", True)
+            if graph_dsa_mla is None
+            else bool(graph_dsa_mla)
         )
         self._moe_split_graph = tuple(
             bool(self._graph_moe_static and self.has_router[i] and _can_split_moe_graph(self.layers[i].mlp))
@@ -200,10 +206,16 @@ class PiecewiseGraphDecoder:
                 self.kda_core_out[i] = torch.zeros((1, batch_size, H, Dh), dtype=self.dtype, device=self.dev)
 
         self.dsa_bufs = {}
+        self._dsa_zero_attn = {}
+        aligned_max_len = (max_seq_len + tile - 1) // tile * tile
         for i, L in enumerate(self.layers):
             if not self.is_kda[i]:
                 sa = L.self_attention
                 idx = sa.indexer
+                width = (idx.topk + idx.pool_size - 1 + 63) // 64 * 64
+                max_pools = max(1, aligned_max_len // idx.pool_size)
+                ix_buf = torch.full((batch_size, 1, 1, width), -1, dtype=torch.int32, device=self.dev)
+                ix_buf[:, 0, 0, 0] = 0
                 self.dsa_bufs[i] = dict(
                     q_new=torch.zeros((batch_size, 1, sa.heads, sa.kv_rank + 64), dtype=self.dtype, device=self.dev),
                     kv_new=torch.zeros((batch_size, sa.kv_rank + 64), dtype=self.dtype, device=self.dev),
@@ -212,6 +224,11 @@ class PiecewiseGraphDecoder:
                     w_new=torch.zeros((batch_size, 1, idx.heads), dtype=torch.float32, device=self.dev),
                     g_new=torch.zeros((batch_size, idx.index_kpool_compress_gate.shape[0]), dtype=self.dtype, device=self.dev),
                     wv=torch.zeros((sa.heads, sa.v_dim, sa.kv_rank), dtype=self.dtype, device=self.dev),
+                    ix_buf=ix_buf,
+                    scores_buf=torch.empty((batch_size, 1, max_pools), dtype=torch.float32, device=self.dev),
+                )
+                self._dsa_zero_attn[i] = torch.zeros(
+                    (batch_size, sa.heads, sa.kv_rank), dtype=self.dtype, device=self.dev
                 )
 
         self._body_captured = False
@@ -230,6 +247,9 @@ class PiecewiseGraphDecoder:
         self._hetero_old_ring = _PinnedRing((batch_size,), torch.long)
         self._hetero_act_ring = _PinnedRing((batch_size,), torch.bool)
         self._hetero_com_ring = _PinnedRing((batch_size,), torch.bool)
+        self._dsa_active_mask = torch.ones((batch_size, 1, 1), dtype=torch.bool, device=self.dev)
+        self._dsa_all_active = True
+        self._dsa_mask_ring = _PinnedRing((batch_size,), torch.bool)
         self._dsa_idx_gpu = torch.zeros((batch_size,), dtype=torch.long, device=self.dev)
         self._dsa_L_gpu = torch.zeros((batch_size,), dtype=torch.long, device=self.dev)
         self._dsa_idx_ring = _PinnedRing((batch_size,), torch.long)
@@ -260,6 +280,12 @@ class PiecewiseGraphDecoder:
                 c.stats = dict(prefill=0, decode_steps=0, decode_tokens=0)
             else:
                 c.reset(self.batch_size, self.max_seq_len)
+
+        for db in self.dsa_bufs.values():
+            db["ix_buf"].fill_(-1)
+            db["ix_buf"][:, 0, 0, 0] = 0
+        self._dsa_active_mask.fill_(True)
+        self._dsa_all_active = True
 
     def _run_mhc_pre(self, L, kind: str, h_in: torch.Tensor, post_buf: torch.Tensor, res_buf: torch.Tensor):
         g5n = glm5.get_glm5_layer_module()
@@ -338,6 +364,11 @@ class PiecewiseGraphDecoder:
         ci = self.layer_caches[i]
         db = self.dsa_bufs[i]
         B = self.batch_size
+        if getattr(self, "_graph_dsa_mla", False):
+            ob, _ = ci._mla_kernel(db["q_new"], ci.kv_buf, db["ix_buf"])
+            ci._attn_out[:B].copy_(
+                torch.where(self._dsa_active_mask, ob[:, 0], self._dsa_zero_attn[i])
+            )
         value = torch.bmm(ci._attn_out.transpose(0, 1), db["wv"].transpose(1, 2)).transpose(0, 1)
         out_b = ci.layer.o_proj(value.flatten(1))[:B]
         out = out_b if B == self.tile else F.pad(out_b, (0, 0, 0, self.tile - B))
@@ -796,6 +827,24 @@ class PiecewiseGraphDecoder:
         else:
             self._run_kda_core_hetero_eager(i, slots)
 
+    def _set_dsa_active_mask(self, active_slots: list[int] | None) -> None:
+        B = self.batch_size
+        if active_slots is None or len(active_slots) == B:
+            if not self._dsa_all_active:
+                self._dsa_active_mask.fill_(True)
+                self._dsa_all_active = True
+            return
+        self._dsa_all_active = False
+        if not active_slots:
+            self._dsa_active_mask.fill_(False)
+            return
+        m_i, m_cpu = self._dsa_mask_ring.acquire()
+        m_cpu.fill_(False)
+        for b in active_slots:
+            m_cpu[b] = True
+        self._dsa_active_mask.view(B).copy_(m_cpu, non_blocking=True)
+        self._dsa_mask_ring.mark_copied(m_i)
+
     def _run_dsa_attend_eager(self, i: int, active_slots: list[int] | None = None):
         c = self.layer_caches[i]
         db = self.dsa_bufs[i]
@@ -804,13 +853,14 @@ class PiecewiseGraphDecoder:
         topk = idx.topk
         B = self.batch_size
         L = c.uniform_len
+        graph_mla = bool(getattr(self, "_graph_dsa_mla", False))
         if L is not None and (active_slots is None or len(active_slots) == B):
             end = L + 1
             assert end <= c.max_seq_len, f"end={end} > max_seq_len={c.max_seq_len}"
 
-            c.kv_buf[:, L, 0].copy_(db["kv_new"])
-            c.ik_buf[:, L].copy_(db["ik_new"])
-            c.gates_buf[:, L].copy_(db["g_new"])
+            fast_dsa.dsa_append_uniform(
+                c.kv_buf, c.ik_buf, c.gates_buf, db["kv_new"], db["ik_new"], db["g_new"], L
+            )
 
             count = end // pool_size
             if end % pool_size == 0:
@@ -822,13 +872,19 @@ class PiecewiseGraphDecoder:
                 c.pool_buf[:, g_idx].copy_((keys.float() * w_p).sum(1).to(keys.dtype))
 
             if count:
-                scores = triton_indexer_scores(db["iq_new"], c.pool_buf, db["w_new"], count)[:, 0]
+                scores = fast_dsa.triton_indexer_scores(
+                    db["iq_new"], c.pool_buf, db["w_new"], count, out=db["scores_buf"][:, :1, :count]
+                )[:, 0]
             else:
-                scores = torch.empty((B, 0), dtype=torch.float32, device=self.dev)
-            c.pos_buf.fill_(end)
-            ix = select_indices_from_scores(scores, c.pos_buf, pool_size, topk)
-            ob, _ = c._mla_kernel(db["q_new"], c.kv_buf, ix.unsqueeze(1).contiguous())
-            c._attn_out[:B].copy_(ob[:, 0])
+                scores = db["scores_buf"][:, 0, :0]
+            fast_dsa.select_indices_from_scores_into(
+                scores, None, pool_size, topk, db["ix_buf"], uniform_end=end
+            )
+            if graph_mla:
+                self._set_dsa_active_mask(None)
+            else:
+                ob, _ = c._mla_kernel(db["q_new"], c.kv_buf, db["ix_buf"])
+                c._attn_out[:B].copy_(ob[:, 0])
             c.uniform_len = end
             c.lengths = [end] * B
             c.stats["decode_steps"] += 1
@@ -837,7 +893,12 @@ class PiecewiseGraphDecoder:
 
         slots = list(range(B)) if active_slots is None else active_slots
         if not slots:
-            c._attn_out.zero_()
+            if graph_mla:
+                db["ix_buf"].fill_(-1)
+                db["ix_buf"][:, 0, 0, 0] = 0
+                self._set_dsa_active_mask(slots)
+            else:
+                c._attn_out.zero_()
             c.stats["decode_steps"] += 1
             return
 
@@ -858,9 +919,9 @@ class PiecewiseGraphDecoder:
         self._dsa_L_gpu[:n_act].copy_(len_cpu[:n_act], non_blocking=True)
         self._dsa_L_ring.mark_copied(len_i)
         act_L = self._dsa_L_gpu[:n_act]
-        c.kv_buf[act_idx, act_L, 0] = db["kv_new"][act_idx]
-        c.ik_buf[act_idx, act_L] = db["ik_new"][act_idx]
-        c.gates_buf[act_idx, act_L] = db["g_new"][act_idx]
+        fast_dsa.dsa_append_hetero(
+            c.kv_buf, c.ik_buf, c.gates_buf, db["kv_new"], db["ik_new"], db["g_new"], act_idx, act_L
+        )
 
         ape_f = idx.index_kpool_compress_ape.float()
         pool_updates = []
@@ -885,16 +946,21 @@ class PiecewiseGraphDecoder:
         self._dsa_pos_ring.mark_copied(pos_i)
         max_count = max_end // pool_size
         if max_count:
-            scores = triton_indexer_scores(db["iq_new"], c.pool_buf, db["w_new"], max_count)[:, 0]
+            scores = fast_dsa.triton_indexer_scores(
+                db["iq_new"], c.pool_buf, db["w_new"], max_count, out=db["scores_buf"][:, :1, :max_count]
+            )[:, 0]
         else:
-            scores = torch.empty((B, 0), dtype=torch.float32, device=self.dev)
-        ix = select_indices_from_scores(scores, c.pos_buf, pool_size, topk)
-        ob, _ = c._mla_kernel(db["q_new"], c.kv_buf, ix.unsqueeze(1).contiguous())
-        if len(slots) < B:
-            c._attn_out.zero_()
-            c._attn_out[act_idx] = ob[act_idx, 0]
+            scores = db["scores_buf"][:, 0, :0]
+        fast_dsa.select_indices_from_scores_into(scores, c.pos_buf, pool_size, topk, db["ix_buf"])
+        if graph_mla:
+            self._set_dsa_active_mask(slots)
         else:
-            c._attn_out[:B].copy_(ob[:, 0])
+            ob, _ = c._mla_kernel(db["q_new"], c.kv_buf, db["ix_buf"])
+            if len(slots) < B:
+                c._attn_out.zero_()
+                c._attn_out[act_idx] = ob[act_idx, 0]
+            else:
+                c._attn_out[:B].copy_(ob[:, 0])
         c.stats["decode_steps"] += 1
         c.stats["decode_tokens"] += len(slots)
 
@@ -964,11 +1030,21 @@ class PiecewiseGraphDecoder:
                             self.moe_in, self.moe_probs[idx], self.moe_routing_map[idx]
                         )
                         disp_in, probs = mlp.dispatch(hs, probs)
-                        out_m, bias_m = mlp.routed_experts_compute(disp_in, probs)
-                        if bias_m is not None:
-                            raise RuntimeError(
-                                f"Unexpected non-None mlp_bias in split MoE path: {type(bias_m).__name__}"
-                            )
+                        out_m = None
+                        experts = getattr(mlp, "experts", None)
+                        dg_ctrl = (
+                            getattr(experts, "_megatron_kl0_deepgemm_ctrl", None)
+                            if experts is not None
+                            else None
+                        )
+                        if dg_ctrl is not None:
+                            out_m = dg_ctrl.try_run_direct_deepep_masked_eval(mlp, disp_in)
+                        if out_m is None:
+                            out_m, bias_m = mlp.routed_experts_compute(disp_in, probs)
+                            if bias_m is not None:
+                                raise RuntimeError(
+                                    f"Unexpected non-None mlp_bias in split MoE path: {type(bias_m).__name__}"
+                                )
                         out_m = mlp.combine(out_m)
                         out_m = mlp.token_dispatcher.combine_postprocess(out_m)
                         self.moe_out.copy_(out_m)
@@ -1020,7 +1096,7 @@ class _GraphRolloutContext:
         self.cache._orig_routes.clear()
 
 
-_GRAPH_DECODER_CACHE: dict[tuple[int, int, int, int, bool | None, bool], PiecewiseGraphDecoder] = {}
+_GRAPH_DECODER_CACHE: dict[tuple[int, int, int, int, bool | None, bool, bool], PiecewiseGraphDecoder] = {}
 
 
 def clear_graph_decoder_cache(model=None) -> int:
@@ -1044,6 +1120,7 @@ def get_graph_decoder(
     *,
     mask_dummy: bool | None = None,
     graph_moe_static: bool | None = None,
+    graph_dsa_mla: bool | None = None,
 ) -> PiecewiseGraphDecoder:
     cap = max(4096, (max_seq_len + 1023) // 1024 * 1024)
     split_flag = (
@@ -1051,7 +1128,12 @@ def get_graph_decoder(
         if graph_moe_static is None
         else bool(graph_moe_static)
     )
-    key = (id(model), batch_size, tile, cap, mask_dummy, split_flag)
+    dsa_mla_flag = (
+        parse_bool_env("MEGATRON_KL0_GRAPH_DSA_MLA", True)
+        if graph_dsa_mla is None
+        else bool(graph_dsa_mla)
+    )
+    key = (id(model), batch_size, tile, cap, mask_dummy, split_flag, dsa_mla_flag)
     dec = _GRAPH_DECODER_CACHE.get(key)
     if dec is None:
         dec = PiecewiseGraphDecoder(
@@ -1061,6 +1143,7 @@ def get_graph_decoder(
             max_seq_len=cap,
             mask_dummy=mask_dummy,
             graph_moe_static=split_flag,
+            graph_dsa_mla=dsa_mla_flag,
         )
         _GRAPH_DECODER_CACHE[key] = dec
     return dec
