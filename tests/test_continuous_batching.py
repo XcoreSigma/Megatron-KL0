@@ -257,6 +257,209 @@ class TestContinuousBatchScheduler(unittest.TestCase):
                     self.assertEqual(m.prefill_calls + m.idle_prefill_calls, prefill_rounds)
                     self.assertEqual([c.request_id for c in comp], [req.request_id for req in rank_reqs[r]])
 
+    def test_shared_prefix_admission_wave_and_token0_eos_clone_order(self):
+        EOS = 2
+        prompt_a = (11, 22, 33, 44)
+        prompt_b = (55, 66, 77)
+        reqs = [
+            RolloutRequest(0, prompt_a, 5, 10, frozenset({EOS})),
+            RolloutRequest(1, prompt_a, 5, 11, frozenset({EOS})),
+            RolloutRequest(2, prompt_b, 4, 12, frozenset({EOS})),
+            RolloutRequest(3, prompt_a, 5, 13, frozenset({EOS})),
+            RolloutRequest(4, prompt_b, 3, 14, frozenset({EOS})),
+        ]
+        sched = ContinuousBatchScheduler(reqs, slot_capacity=4)
+        self.assertEqual(sched.need_prefill_count(), 4)
+        self.assertEqual(sched.need_unique_prefill_count(), 2)
+        preview = sched.peek_admission_wave()
+        self.assertEqual([slot for slot, _, _ in preview], [0, 1, 2, 3])
+        self.assertEqual(len(sched.queue), 5)  # peek must not mutate queue
+
+        wave = sched.pop_admission_wave()
+        self.assertEqual(wave, preview)
+        self.assertEqual(len(sched.queue), 1)
+
+        # Simulate cloning ALL duplicates BEFORE record_prefill/clear_slot:
+        # req 0 hits EOS on token 0 and clears slot 0 immediately, while slots 1 & 3 keep cloned state!
+        cloned_state: dict[int, tuple[int, ...]] = {}
+        prompt_to_src: dict[tuple[int, ...], int] = {}
+        for slot_idx, _, req in wave:
+            if req.prompt not in prompt_to_src:
+                prompt_to_src[req.prompt] = slot_idx
+                cloned_state[slot_idx] = req.prompt
+        for slot_idx, _, req in wave:
+            src = prompt_to_src[req.prompt]
+            if slot_idx != src:
+                cloned_state[slot_idx] = cloned_state[src]
+        for slot_idx, order_idx, req in wave:
+            src = prompt_to_src[req.prompt]
+            tok = EOS if req.request_id == 0 else (100 + req.request_id)
+            done = sched.record_prefill(
+                slot_idx,
+                order_idx,
+                req,
+                list(req.prompt),
+                tok,
+                -0.25,
+                first_token_id=tok,
+                from_cache_clone=(slot_idx != src),
+            )
+            if done is not None:
+                cloned_state.pop(slot_idx, None)
+        self.assertNotIn(0, cloned_state)
+        self.assertEqual(cloned_state[1], prompt_a)
+        self.assertEqual(cloned_state[3], prompt_a)
+        self.assertEqual(cloned_state[2], prompt_b)
+        self.assertEqual(sched.prefill_calls, 2)
+        self.assertEqual(sched.prefill_cache_clones, 2)
+
+        # Remaining queued req 4 immediately enters freed slot 0!
+        self.assertEqual(sched.need_prefill_count(), 1)
+        self.assertEqual(sched.need_unique_prefill_count(), 1)
+        _simulate_distributed_lockstep([sched], lambda req, step: 200 + step)
+        comp, metrics = sched.finalize()
+        self.assertEqual([c.request_id for c in comp], [0, 1, 2, 3, 4])
+        self.assertEqual([c.response_len for c in comp], [1, 5, 4, 5, 3])
+        self.assertEqual(metrics.prefill_calls, 3)
+        self.assertEqual(metrics.prefill_cache_clones, 2)
+
+    def test_deferred_eos_sync_chunk_bit_identical_to_k1(self):
+        EOS = 999
+
+        def _simulate_chunked(
+            rank_reqs: list[list[RolloutRequest]],
+            slot_capacity: int,
+            token_stream_fn,
+            sync_interval: int,
+        ):
+            schedulers = [ContinuousBatchScheduler(r, slot_capacity=slot_capacity) for r in rank_reqs]
+            sync_rounds = 0
+            while True:
+                while True:
+                    sync_rounds += 1
+                    needs = [s.need_prefill_count() for s in schedulers]
+                    actives = [len(s.active_slots()) for s in schedulers]
+                    queued = [len(s.queue) for s in schedulers]
+                    chunk_invs = [
+                        (sync_interval - min(sync_interval, s.min_remaining_budget()))
+                        if (sync_interval > 1 and len(s.active_slots()) > 0)
+                        else 0
+                        for s in schedulers
+                    ]
+                    global_need = max(needs)
+                    global_active = max(actives)
+                    global_queued = max(queued)
+                    global_chunk_inv = max(chunk_invs)
+                    if global_need == 0:
+                        break
+                    for _ in range(global_need):
+                        for sched in schedulers:
+                            adm = sched.pop_next_admission()
+                            if adm is not None:
+                                slot_idx, order_idx, req = adm
+                                tok = token_stream_fn(req, 0)
+                                sched.record_prefill(
+                                    slot_idx,
+                                    order_idx,
+                                    req,
+                                    list(req.prompt),
+                                    tok,
+                                    -0.1 * (req.request_id + 1),
+                                    first_token_id=tok if req.eos_token_ids else None,
+                                )
+                            else:
+                                sched.record_idle_prefill()
+                if global_active == 0:
+                    break
+
+                chunk_steps = (
+                    max(1, sync_interval - global_chunk_inv)
+                    if (sync_interval > 1 and global_queued == 0)
+                    else 1
+                )
+                for sched in schedulers:
+                    act = sched.active_slots()
+                    if not act:
+                        empty = [[] for _ in range(chunk_steps)]
+                        sched.record_decode_chunk([], empty, empty)
+                        continue
+                    c_toks = []
+                    c_lps = []
+                    base_lens = [len(sched.slots[s].gen_tokens) for s in act]
+                    for t in range(chunk_steps):
+                        step_toks = []
+                        step_lps = []
+                        for pos, s in enumerate(act):
+                            slot = sched.slots[s]
+                            step_num = base_lens[pos] + t
+                            tok = token_stream_fn(slot.req, step_num)
+                            step_toks.append(tok)
+                            step_lps.append(-0.1 * (slot.req.request_id + 1) - 0.01 * step_num)
+                        c_toks.append(step_toks)
+                        c_lps.append(step_lps)
+                    sched.record_decode_chunk(
+                        act,
+                        c_toks,
+                        c_lps,
+                        chunk_token_ids=c_toks if sched.has_eos_check_active() else None,
+                    )
+            return [s.finalize() for s in schedulers], sync_rounds
+
+        # Case 1: GRPO single-wave W2-cal across EP8 (75% early EOS, some hit max_tokens=40, 1 idle rank)
+        rank_reqs_w2 = []
+        for r in range(8):
+            reqs = []
+            for j in range(4):
+                rid = r * 4 + j
+                budget = 1 if (r == 6 and j == 0) else (40 if j != 3 else 25)
+                reqs.append(RolloutRequest(rid, (10 + r, 20 + r), budget, 1000 + rid, frozenset({EOS})))
+            if r == 6:
+                reqs = reqs[:1]  # finishes immediately on prefill token 0 -> idle rank
+            rank_reqs_w2.append(reqs)
+
+        def _w2_stream(req: RolloutRequest, step: int) -> int:
+            if req.request_id % 4 == 0 and step == 0:
+                return EOS
+            if req.request_id % 3 == 1 and step == 3 + (req.request_id % 19):
+                return EOS
+            return 500 + (req.request_id * 13 + step * 7) % 300
+
+        ref_res, ref_syncs = _simulate_chunked(rank_reqs_w2, 4, _w2_stream, sync_interval=1)
+        for k_interval in (4, 8, 16):
+            with self.subTest(k_interval=k_interval):
+                got_res, got_syncs = _simulate_chunked(rank_reqs_w2, 4, _w2_stream, sync_interval=k_interval)
+                self.assertLess(got_syncs, ref_syncs)
+                # All ranks stay in strict lockstep decode_steps
+                step_counts = {m.decode_steps for _, m in got_res}
+                self.assertEqual(len(step_counts), 1)
+                for r in range(8):
+                    ref_comp, ref_m = ref_res[r]
+                    got_comp, got_m = got_res[r]
+                    self.assertEqual(len(got_comp), len(ref_comp))
+                    self.assertEqual(got_m.total_generated_tokens, ref_m.total_generated_tokens)
+                    self.assertEqual(got_m.eos_stops, ref_m.eos_stops)
+                    self.assertEqual(got_m.max_token_stops, ref_m.max_token_stops)
+                    for gc, rc in zip(got_comp, ref_comp):
+                        self.assertEqual(gc.request_id, rc.request_id)
+                        self.assertEqual(gc.tokens, rc.tokens)
+                        self.assertEqual(gc.sampler_logprobs, rc.sampler_logprobs)
+                        self.assertEqual(gc.response_len, rc.response_len)
+                        self.assertEqual(gc.stop_reason, rc.stop_reason)
+
+        # Case 2: Multi-wave queued continuous batching -> automatically uses K=1 while queue non-empty,
+        # then K=16 during drain, staying 100% identical to K=1!
+        rank_reqs_multi = [
+            [RolloutRequest(r * 10 + j, (1, 2), 18 - (j % 5) * 3, 50 + r * 10 + j, frozenset({EOS})) for j in range(6)]
+            for r in range(4)
+        ]
+        ref_m_res, _ = _simulate_chunked(rank_reqs_multi, 2, _w2_stream, sync_interval=1)
+        got_m_res, _ = _simulate_chunked(rank_reqs_multi, 2, _w2_stream, sync_interval=16)
+        for r in range(4):
+            self.assertEqual(
+                [(c.request_id, c.tokens, c.sampler_logprobs, c.stop_reason) for c in got_m_res[r][0]],
+                [(c.request_id, c.tokens, c.sampler_logprobs, c.stop_reason) for c in ref_m_res[r][0]],
+            )
+
 
 class TestVariableLengthTrainingAndE2EHelpers(unittest.TestCase):
     def test_make_multi_batch_and_run_train_step_variable_resp_lengths(self):

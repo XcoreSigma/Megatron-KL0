@@ -95,6 +95,45 @@ def _can_split_moe_graph(mlp) -> bool:
     return True
 
 
+def _can_direct_deepep_stream(mlp) -> bool:
+    """Return True when ``mlp`` can execute DeepEP dispatch/combine directly on the active stream.
+
+    Preconditions match MCore ``MoEFlexTokenDispatcher`` + ``_DeepepManager`` when
+    ``tp_size == 1`` and ``capacity_factor is None`` so routing metadata ``(token_probs,
+    token_indices)`` can be computed inside the body CUDA graph and DeepEP's normal
+    (non-low-latency) kernel can run directly on the compute stream without ``FusedDispatch``
+    / ``FusedCombine`` autograd wrappers or cross-stream ``EventOverlap`` hops.
+    """
+    td = getattr(mlp, "token_dispatcher", None)
+    if td is None:
+        return False
+    if getattr(td, "tp_size", 1) != 1:
+        return False
+    if getattr(td, "shared_experts", None) is not None:
+        return False
+    cm = getattr(td, "_comm_manager", None)
+    if cm is None or type(cm).__name__ != "_DeepepManager":
+        return False
+    if getattr(cm, "capacity_factor", None) is not None:
+        return False
+    if getattr(cm, "group", None) is None:
+        return False
+    if not isinstance(getattr(cm, "num_experts", None), int):
+        return False
+    if not isinstance(getattr(cm, "router_topk", None), int):
+        return False
+    cm_cfg = getattr(cm, "config", None)
+    if cm_cfg is not None and getattr(cm_cfg, "moe_router_padding_for_quantization", False):
+        return False
+    try:
+        from megatron.core.transformer.moe import fused_a2a
+    except Exception:
+        return False
+    return callable(getattr(fused_a2a, "get_buffer", None)) and callable(
+        getattr(fused_a2a, "get_hidden_bytes", None)
+    )
+
+
 class _PinnedRing:
     """Bounded pinned-CPU staging ring with per-slot CUDA events for race-free async H2D copies."""
 
@@ -129,6 +168,7 @@ class PiecewiseGraphDecoder:
         mask_dummy: bool | None = None,
         graph_moe_static: bool | None = None,
         graph_dsa_mla: bool | None = None,
+        direct_deepep_stream: bool | None = None,
     ):
         g5n_attn = glm5.get_glm5_attention_module()
 
@@ -152,10 +192,23 @@ class PiecewiseGraphDecoder:
             if graph_dsa_mla is None
             else bool(graph_dsa_mla)
         )
+        self._direct_deepep_stream = (
+            parse_bool_env("MEGATRON_KL0_DIRECT_DEEPEP_STREAM", True)
+            if direct_deepep_stream is None
+            else bool(direct_deepep_stream)
+        )
         self._moe_split_graph = tuple(
             bool(self._graph_moe_static and self.has_router[i] and _can_split_moe_graph(self.layers[i].mlp))
             for i in range(len(self.layers))
         )
+        self._moe_direct_deepep = [
+            bool(
+                self._direct_deepep_stream
+                and self._moe_split_graph[i]
+                and _can_direct_deepep_stream(self.layers[i].mlp)
+            )
+            for i in range(len(self.layers))
+        ]
         self.dev = next(self.gpt.parameters()).device
         self.dtype = next(self.gpt.parameters()).dtype
         self.body_pool = torch.cuda.graph_pool_handle()
@@ -184,9 +237,17 @@ class PiecewiseGraphDecoder:
         self.res_f = [torch.zeros((tile, 1, hc_mult, hc_mult), dtype=torch.float32, device=self.dev) for _ in self.layers]
         self.moe_in = torch.zeros((tile, 1, H_model), dtype=self.dtype, device=self.dev)
         self.moe_out = torch.zeros((tile, 1, H_model), dtype=self.dtype, device=self.dev)
+        self.moe_in_2d = self.moe_in.view(tile, H_model)
+        self.moe_in_b = self.moe_in_2d[:batch_size]
+        self.moe_out_2d = self.moe_out.view(tile, H_model)
+        self.moe_out_b = self.moe_out_2d[:batch_size]
+        self._moe_meta_rows = batch_size if self.cache._mask_dummy else tile
         self.moe_shared_out: dict[int, torch.Tensor | None] = {}
         self.moe_probs: dict[int, torch.Tensor] = {}
         self.moe_routing_map: dict[int, torch.Tensor] = {}
+        self.moe_tok_probs: dict[int, torch.Tensor] = {}
+        self.moe_tok_indices: dict[int, torch.Tensor] = {}
+        self._deepep_buf_cache: dict[int, tuple[object, object]] = {}
 
         self.kda_x = {}
         self.kda_new = {}
@@ -249,6 +310,7 @@ class PiecewiseGraphDecoder:
         self._hetero_com_ring = _PinnedRing((batch_size,), torch.bool)
         self._dsa_active_mask = torch.ones((batch_size, 1, 1), dtype=torch.bool, device=self.dev)
         self._dsa_all_active = True
+        self._dsa_mask_key: tuple[int, ...] | None = None
         self._dsa_mask_ring = _PinnedRing((batch_size,), torch.bool)
         self._dsa_idx_gpu = torch.zeros((batch_size,), dtype=torch.long, device=self.dev)
         self._dsa_L_gpu = torch.zeros((batch_size,), dtype=torch.long, device=self.dev)
@@ -284,8 +346,10 @@ class PiecewiseGraphDecoder:
         for db in self.dsa_bufs.values():
             db["ix_buf"].fill_(-1)
             db["ix_buf"][:, 0, 0, 0] = 0
+        self.moe_out.zero_()
         self._dsa_active_mask.fill_(True)
         self._dsa_all_active = True
+        self._dsa_mask_key = None
 
     def _run_mhc_pre(self, L, kind: str, h_in: torch.Tensor, post_buf: torch.Tensor, res_buf: torch.Tensor):
         g5n = glm5.get_glm5_layer_module()
@@ -388,6 +452,32 @@ class PiecewiseGraphDecoder:
         flags = getattr(self, "_moe_split_graph", None)
         return bool(flags and i < len(flags) and flags[i])
 
+    def _is_moe_direct_deepep(self, i: int) -> bool:
+        flags = getattr(self, "_moe_direct_deepep", None)
+        return bool(flags and i < len(flags) and flags[i])
+
+    @staticmethod
+    def _extract_deepep_routing_metadata(
+        probs: torch.Tensor,
+        routing_map: torch.Tensor,
+        rows: int,
+        router_topk: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Graph-capturable equivalent of ``_DeepepManager.setup_metadata`` (``tp_size == 1``, no capacity drop)."""
+        probs_2d = probs[:rows].reshape(rows, -1)
+        if routing_map.dtype == torch.bool:
+            tok_probs, tok_indices = torch.topk(probs_2d, router_topk, dim=-1)
+        else:
+            tok_indices = routing_map[:rows].reshape(rows, -1).contiguous()
+            if tok_indices.dtype != torch.int64:
+                tok_indices = tok_indices.to(torch.int64)
+            invalid_routes = tok_indices < 0
+            tok_probs = probs_2d.gather(1, tok_indices.masked_fill(invalid_routes, 0))
+            tok_probs = tok_probs.masked_fill(invalid_routes, 0)
+        if tok_probs.dtype != torch.float32:
+            tok_probs = tok_probs.float()
+        return tok_probs, tok_indices
+
     def _op_moe_pre(self, i: int):
         Li = self.layers[i]
         x_f = self._run_mhc_pre(Li, "ffn", self.h_streams, self.post_f[i], self.res_f[i])
@@ -398,8 +488,16 @@ class PiecewiseGraphDecoder:
             if shared_out is not None:
                 self.moe_shared_out[i].copy_(shared_out)
             probs, routing_map = mlp.route(self.moe_in)
-            self.moe_probs[i].copy_(probs)
-            self.moe_routing_map[i].copy_(routing_map)
+            if self._is_moe_direct_deepep(i):
+                cm = mlp.token_dispatcher._comm_manager
+                tok_probs, tok_indices = self._extract_deepep_routing_metadata(
+                    probs, routing_map, self._moe_meta_rows, cm.router_topk
+                )
+                self.moe_tok_probs[i].copy_(tok_probs)
+                self.moe_tok_indices[i].copy_(tok_indices)
+            else:
+                self.moe_probs[i].copy_(probs)
+                self.moe_routing_map[i].copy_(routing_map)
 
     def _op_moe_post(self, i: int) -> torch.Tensor:
         g5n = glm5.get_glm5_layer_module()
@@ -475,14 +573,27 @@ class PiecewiseGraphDecoder:
         flags = getattr(self, "_moe_split_graph", None)
         if not flags:
             return
+        tok_probs_map = getattr(self, "moe_tok_probs", None)
         for i, split in enumerate(flags):
-            if not split or i in self.moe_probs:
+            if not split:
+                continue
+            if i in self.moe_probs or (tok_probs_map is not None and i in tok_probs_map):
                 continue
             mlp = self.layers[i].mlp
             mlp.select_token_dispatcher()
             shared_out = mlp.shared_experts_compute(self.moe_in)
             probs, routing_map = mlp.route(self.moe_in)
             self.moe_shared_out[i] = torch.zeros_like(shared_out) if shared_out is not None else None
+            if self._is_moe_direct_deepep(i):
+                if probs.shape[0] == self.tile and routing_map.shape[0] == self.tile:
+                    cm = mlp.token_dispatcher._comm_manager
+                    tok_probs, tok_indices = self._extract_deepep_routing_metadata(
+                        probs, routing_map, self._moe_meta_rows, cm.router_topk
+                    )
+                    self.moe_tok_probs[i] = torch.zeros_like(tok_probs)
+                    self.moe_tok_indices[i] = torch.zeros_like(tok_indices)
+                    continue
+                self._moe_direct_deepep[i] = False
             self.moe_probs[i] = torch.zeros_like(probs)
             self.moe_routing_map[i] = torch.zeros_like(routing_map)
 
@@ -509,7 +620,7 @@ class PiecewiseGraphDecoder:
 
         self._body_captured = True
 
-    def _run_kda_core_graphed(self, i: int):
+    def _run_kda_core_graphed(self, i: int, active_slots: list[int] | None = None):
         from fla.modules.l2norm import l2norm_fwd
         from fla.ops.kda.chunk import chunk_kda_fwd
 
@@ -517,10 +628,14 @@ class PiecewiseGraphDecoder:
         layer = c.layer
         B = self.batch_size
         H, Dh = layer.heads, layer.head_dim
-        old = (c.uniform_len if c.uniform_len is not None else c.lengths[0]) % BLOCK
+        all_active = active_slots is None or len(active_slots) == B
+        b0 = 0 if all_active else active_slots[0]
+        old = (
+            c.uniform_len if (all_active and c.uniform_len is not None) else c.lengths[b0]
+        ) % BLOCK
         seg_len = old + 1
         commit = seg_len == BLOCK
-        has_state = c.has_state[0]
+        has_state = c.has_state[b0]
         key = (i, old, has_state)
 
         g = self._kda_graphs.get(key)
@@ -577,17 +692,25 @@ class PiecewiseGraphDecoder:
             self._kda_graphs[key] = g
 
         g.replay()
-        if commit:
-            for b in range(B):
-                c.has_state[b] = True
-        if c.uniform_len is not None:
-            c.uniform_len += 1
-            c.lengths = [c.uniform_len] * B
+        if all_active:
+            if commit:
+                for b in range(B):
+                    c.has_state[b] = True
+            if c.uniform_len is not None:
+                c.uniform_len += 1
+                c.lengths = [c.uniform_len] * B
+            else:
+                for b in range(B):
+                    c.lengths[b] += 1
+            c.stats["decode_tokens"] += B
         else:
-            for b in range(B):
+            c.uniform_len = None
+            for b in active_slots:
+                if commit:
+                    c.has_state[b] = True
                 c.lengths[b] += 1
+            c.stats["decode_tokens"] += len(active_slots)
         c.stats["decode_steps"] += 1
-        c.stats["decode_tokens"] += B
 
     def _run_kda_core_hetero_graphed(
         self,
@@ -815,7 +938,7 @@ class PiecewiseGraphDecoder:
     ):
         c = self.layer_caches[i]
         if kda_mode == "uniform_mod":
-            self._run_kda_core_graphed(i)
+            self._run_kda_core_graphed(i, active_slots)
             return
         slots = list(range(self.batch_size)) if active_slots is None else active_slots
         if not slots:
@@ -830,10 +953,15 @@ class PiecewiseGraphDecoder:
     def _set_dsa_active_mask(self, active_slots: list[int] | None) -> None:
         B = self.batch_size
         if active_slots is None or len(active_slots) == B:
-            if not self._dsa_all_active:
+            if not self._dsa_all_active or self._dsa_mask_key is not None:
                 self._dsa_active_mask.fill_(True)
                 self._dsa_all_active = True
+                self._dsa_mask_key = None
             return
+        key = tuple(active_slots)
+        if self._dsa_mask_key == key and not self._dsa_all_active:
+            return
+        self._dsa_mask_key = key
         self._dsa_all_active = False
         if not active_slots:
             self._dsa_active_mask.fill_(False)
@@ -852,9 +980,25 @@ class PiecewiseGraphDecoder:
         pool_size = idx.pool_size
         topk = idx.topk
         B = self.batch_size
-        L = c.uniform_len
         graph_mla = bool(getattr(self, "_graph_dsa_mla", False))
-        if L is not None and (active_slots is None or len(active_slots) == B):
+        slots = list(range(B)) if active_slots is None else active_slots
+        if not slots:
+            if graph_mla:
+                db["ix_buf"].fill_(-1)
+                db["ix_buf"][:, 0, 0, 0] = 0
+                self._set_dsa_active_mask(slots)
+            else:
+                c._attn_out.zero_()
+            c.stats["decode_steps"] += 1
+            return
+
+        all_active = len(slots) == B
+        L0 = c.uniform_len if (all_active and c.uniform_len is not None) else c.lengths[slots[0]]
+        is_active_uniform = (all_active and c.uniform_len is not None) or all(
+            c.lengths[b] == L0 for b in slots
+        )
+        if is_active_uniform:
+            L = L0
             end = L + 1
             assert end <= c.max_seq_len, f"end={end} > max_seq_len={c.max_seq_len}"
 
@@ -881,25 +1025,24 @@ class PiecewiseGraphDecoder:
                 scores, None, pool_size, topk, db["ix_buf"], uniform_end=end
             )
             if graph_mla:
-                self._set_dsa_active_mask(None)
+                self._set_dsa_active_mask(None if all_active else slots)
             else:
                 ob, _ = c._mla_kernel(db["q_new"], c.kv_buf, db["ix_buf"])
-                c._attn_out[:B].copy_(ob[:, 0])
-            c.uniform_len = end
-            c.lengths = [end] * B
-            c.stats["decode_steps"] += 1
-            c.stats["decode_tokens"] += B
-            return
-
-        slots = list(range(B)) if active_slots is None else active_slots
-        if not slots:
-            if graph_mla:
-                db["ix_buf"].fill_(-1)
-                db["ix_buf"][:, 0, 0, 0] = 0
-                self._set_dsa_active_mask(slots)
+                if all_active:
+                    c._attn_out[:B].copy_(ob[:, 0])
+                else:
+                    c._attn_out.zero_()
+                    act_idx = self.cache._get_active_idx_gpu(self.dev)
+                    c._attn_out[act_idx] = ob[act_idx, 0]
+            if all_active:
+                c.uniform_len = end
+                c.lengths = [end] * B
             else:
-                c._attn_out.zero_()
+                c.uniform_len = None
+                for b in slots:
+                    c.lengths[b] = end
             c.stats["decode_steps"] += 1
+            c.stats["decode_tokens"] += len(slots)
             return
 
         n_act = len(slots)
@@ -981,6 +1124,144 @@ class PiecewiseGraphDecoder:
                     self.max_seq_len,
                 )
 
+    def _get_cached_deepep_buffer(self, i: int, group, x_act: torch.Tensor):
+        from megatron.core.transformer.moe import fused_a2a
+
+        cached = self._deepep_buf_cache.get(i)
+        if cached is not None and cached[0] is group and cached[1] is getattr(fused_a2a, "_buffer", None):
+            return cached[1]
+        buf = fused_a2a.get_buffer(group, fused_a2a.get_hidden_bytes(x_act))
+        self._deepep_buf_cache[i] = (group, buf)
+        return buf
+
+    def _run_moe_direct_deepep_step(self, i: int, active_slots: list[int] | None) -> None:
+        """Run DeepEP normal dispatch -> experts -> combine directly on the current CUDA stream."""
+        mlp = self.layers[i].mlp
+        td = mlp.token_dispatcher
+        cm = td._comm_manager
+        B = self.batch_size
+        mask_dummy = self.cache._mask_dummy
+
+        if not mask_dummy:
+            x_act = self.moe_in_2d
+            idx_act = self.moe_tok_indices[i]
+            probs_act = self.moe_tok_probs[i]
+            full_rows = True
+            empty_active = False
+            act_idx = None
+        elif active_slots is None or len(active_slots) == B:
+            x_act = self.moe_in_b
+            idx_act = self.moe_tok_indices[i]
+            probs_act = self.moe_tok_probs[i]
+            full_rows = True
+            empty_active = False
+            act_idx = None
+        else:
+            act_idx = self.cache._get_active_idx_gpu(self.dev)
+            x_act = self.moe_in_b.index_select(0, act_idx)
+            idx_act = self.moe_tok_indices[i].index_select(0, act_idx)
+            probs_act = self.moe_tok_probs[i].index_select(0, act_idx)
+            full_rows = False
+            empty_active = len(active_slots) == 0
+
+        buf = self._get_cached_deepep_buffer(i, cm.group, x_act)
+        (
+            num_tokens_per_rank,
+            num_tokens_per_rdma_rank,
+            num_tokens_per_expert,
+            is_token_in_rank,
+            _,
+        ) = buf.get_dispatch_layout(
+            idx_act,
+            cm.num_experts,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+        )
+        (
+            recv_x,
+            recv_idx,
+            recv_probs,
+            num_recv_list,
+            handle,
+            _,
+        ) = buf.dispatch(
+            x_act,
+            topk_idx=idx_act,
+            topk_weights=probs_act,
+            num_tokens_per_rank=num_tokens_per_rank,
+            num_tokens_per_rdma_rank=num_tokens_per_rdma_rank,
+            is_token_in_rank=is_token_in_rank,
+            num_tokens_per_expert=num_tokens_per_expert,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+        )
+        obs_counts = getattr(td, "_megatron_kl0_obs_counts", None)
+        if obs_counts is not None:
+            obs_counts["eval.token_dispatch"] += 1
+
+        out_m = None
+        experts = getattr(mlp, "experts", None)
+        dg_ctrl = getattr(experts, "_megatron_kl0_deepgemm_ctrl", None) if experts is not None else None
+        if dg_ctrl is not None:
+            direct_fn = getattr(dg_ctrl, "try_run_direct_deepep_masked_eval_direct", None)
+            if callable(direct_fn):
+                out_m = direct_fn(
+                    mlp,
+                    recv_x,
+                    recv_idx,
+                    recv_probs,
+                    num_recv_list,
+                    allow_alias_output=True,
+                )
+            else:
+                cm.dispatched_indices = recv_idx
+                cm.dispatched_probs = recv_probs
+                cm.tokens_per_expert = num_recv_list
+                try:
+                    out_m = dg_ctrl.try_run_direct_deepep_masked_eval(mlp, recv_x)
+                finally:
+                    cm.dispatched_indices = None
+                    cm.dispatched_probs = None
+                    cm.tokens_per_expert = None
+
+        if out_m is None:
+            cm.token_probs = probs_act
+            cm.dispatched_indices = recv_idx
+            cm.dispatched_probs = recv_probs
+            cm.tokens_per_expert = torch.tensor(num_recv_list)
+            try:
+                out_m, bias_m = mlp.routed_experts_compute(recv_x, probs_act)
+                if bias_m is not None:
+                    raise RuntimeError(
+                        f"Unexpected non-None mlp_bias in split MoE path: {type(bias_m).__name__}"
+                    )
+            finally:
+                cm.dispatched_indices = None
+                cm.dispatched_probs = None
+                cm.tokens_per_expert = None
+                cm.token_probs = None
+
+        comb_x, _, _ = buf.combine(
+            out_m,
+            handle=handle,
+            async_finish=False,
+            previous_event=None,
+            allocate_on_comm_stream=False,
+        )
+        if obs_counts is not None:
+            obs_counts["eval.token_combine"] += 1
+
+        if not mask_dummy:
+            self.moe_out_2d.copy_(comb_x)
+        elif full_rows:
+            self.moe_out_b.copy_(comb_x)
+        else:
+            self.moe_out_b.zero_()
+            if not empty_active:
+                self.moe_out_b.index_copy_(0, act_idx, comb_x)
+
     def step(self, cur_toks: torch.Tensor, active_slots: list[int] | None = None) -> torch.Tensor:
         """Execute one full N-layer graphed decode step for ``cur_toks: [B]`` -> ``logits [1, tile, V]``.
 
@@ -998,13 +1279,13 @@ class PiecewiseGraphDecoder:
         kda_mode = "eager"
         seg_bucket = BLOCK
         any_commit = False
-        if c0 is not None:
-            if len(slots) == B:
-                old0 = c0.lengths[0] % BLOCK
-                hs0 = c0.has_state[0]
-                if all((c0.lengths[b] % BLOCK) == old0 and c0.has_state[b] == hs0 for b in range(B)):
-                    kda_mode = "uniform_mod"
-            if kda_mode == "eager" and slots and all(c0.has_state[b] for b in slots):
+        if c0 is not None and slots:
+            b0 = slots[0]
+            old0 = c0.lengths[b0] % BLOCK
+            hs0 = c0.has_state[b0]
+            if all((c0.lengths[b] % BLOCK) == old0 and c0.has_state[b] == hs0 for b in slots):
+                kda_mode = "uniform_mod"
+            elif all(c0.has_state[b] for b in slots):
                 seg_bucket, any_commit = self._prepare_hetero_kda_meta(slots)
                 kda_mode = "hetero_graphed"
 
@@ -1024,8 +1305,10 @@ class PiecewiseGraphDecoder:
                 elif kind == "dsa_attend":
                     self._run_dsa_attend_eager(idx, active_slots)
                 elif kind == "moe_mlp":
-                    mlp = self.layers[idx].mlp
-                    if self._is_moe_split(idx):
+                    if self._is_moe_direct_deepep(idx):
+                        self._run_moe_direct_deepep_step(idx, active_slots)
+                    elif self._is_moe_split(idx):
+                        mlp = self.layers[idx].mlp
                         hs, probs = mlp.preprocess(
                             self.moe_in, self.moe_probs[idx], self.moe_routing_map[idx]
                         )
@@ -1049,6 +1332,7 @@ class PiecewiseGraphDecoder:
                         out_m = mlp.token_dispatcher.combine_postprocess(out_m)
                         self.moe_out.copy_(out_m)
                     else:
+                        mlp = self.layers[idx].mlp
                         out_m, bias_m = mlp(self.moe_in)
                         if bias_m is not None:
                             out_m = out_m + bias_m
@@ -1096,7 +1380,7 @@ class _GraphRolloutContext:
         self.cache._orig_routes.clear()
 
 
-_GRAPH_DECODER_CACHE: dict[tuple[int, int, int, int, bool | None, bool, bool], PiecewiseGraphDecoder] = {}
+_GRAPH_DECODER_CACHE: dict[tuple[int, int, int, int, bool | None, bool, bool, bool], PiecewiseGraphDecoder] = {}
 
 
 def clear_graph_decoder_cache(model=None) -> int:
@@ -1121,6 +1405,7 @@ def get_graph_decoder(
     mask_dummy: bool | None = None,
     graph_moe_static: bool | None = None,
     graph_dsa_mla: bool | None = None,
+    direct_deepep_stream: bool | None = None,
 ) -> PiecewiseGraphDecoder:
     cap = max(4096, (max_seq_len + 1023) // 1024 * 1024)
     split_flag = (
@@ -1133,7 +1418,12 @@ def get_graph_decoder(
         if graph_dsa_mla is None
         else bool(graph_dsa_mla)
     )
-    key = (id(model), batch_size, tile, cap, mask_dummy, split_flag, dsa_mla_flag)
+    direct_deepep_flag = (
+        parse_bool_env("MEGATRON_KL0_DIRECT_DEEPEP_STREAM", True)
+        if direct_deepep_stream is None
+        else bool(direct_deepep_stream)
+    )
+    key = (id(model), batch_size, tile, cap, mask_dummy, split_flag, dsa_mla_flag, direct_deepep_flag)
     dec = _GRAPH_DECODER_CACHE.get(key)
     if dec is None:
         dec = PiecewiseGraphDecoder(
@@ -1144,6 +1434,7 @@ def get_graph_decoder(
             mask_dummy=mask_dummy,
             graph_moe_static=split_flag,
             graph_dsa_mla=dsa_mla_flag,
+            direct_deepep_stream=direct_deepep_flag,
         )
         _GRAPH_DECODER_CACHE[key] = dec
     return dec

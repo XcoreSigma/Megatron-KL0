@@ -95,6 +95,28 @@ class BatchedKdaLayerV2:
             self.pend_b[b].zero_()
             self.state[b].zero_()
 
+    def clone_slot(self, src: int, dst: int):
+        """Exact bit-for-bit copy of post-prefill KDA state from ``src`` to ``dst``."""
+        if not (0 <= src < self.batch_size and 0 <= dst < self.batch_size):
+            raise IndexError(f"clone_slot({src}, {dst}) out of range for batch_size={self.batch_size}")
+        if src == dst:
+            return
+        self.lengths[dst] = self.lengths[src]
+        self.has_state[dst] = self.has_state[src]
+        self.uniform_len = None
+        if self._alloc_done:
+            for name in ("q", "k", "v"):
+                self.hist_prev[name][dst].copy_(self.hist_prev[name][src])
+            self.pend_q[dst].copy_(self.pend_q[src])
+            self.pend_k[dst].copy_(self.pend_k[src])
+            self.pend_v[dst].copy_(self.pend_v[src])
+            self.pend_g[dst].copy_(self.pend_g[src])
+            self.pend_b[dst].copy_(self.pend_b[src])
+            if self.has_state[src]:
+                self.state[dst].copy_(self.state[src])
+            else:
+                self.state[dst].zero_()
+
     def _ensure_buffers(self, dev, dtype):
         if self._alloc_done:
             return
@@ -403,6 +425,24 @@ class BatchedDsaLayerV2:
         self.lengths[b] = 0
         self.uniform_len = None
 
+    def clone_slot(self, src: int, dst: int):
+        """Exact bit-for-bit copy of post-prefill DSA KV/indexer/pool cache from ``src`` to ``dst``."""
+        if not (0 <= src < self.batch_size and 0 <= dst < self.batch_size):
+            raise IndexError(f"clone_slot({src}, {dst}) out of range for batch_size={self.batch_size}")
+        if src == dst:
+            return
+        L = self.lengths[src]
+        self.lengths[dst] = L
+        self.uniform_len = None
+        if self._alloc_done and L > 0:
+            self.kv_buf[dst, :L].copy_(self.kv_buf[src, :L])
+            self.ik_buf[dst, :L].copy_(self.ik_buf[src, :L])
+            self.gates_buf[dst, :L].copy_(self.gates_buf[src, :L])
+            pool_size = self.layer.indexer.pool_size
+            count = L // pool_size
+            if count > 0:
+                self.pool_buf[dst, :count].copy_(self.pool_buf[src, :count])
+
     def _ensure_buffers(self, dev, dtype, kv_dim: int, ik_dim: int, gate_dim: int, cap: int):
         from slime_plugins.models.glm5.ops.tilelang_sparse_mla_fwd import sparse_mla_fwd
 
@@ -505,8 +545,13 @@ class BatchedDsaLayerV2:
             kv_new = F.pad(p_all["kv"][:B, None], (0, 64))
             q_new = F.pad(p_all["q"][:B], (0, 64)).unsqueeze(1).contiguous()
 
-            if self.uniform_len is not None and len(slots) == B:
-                L = self.uniform_len
+            all_active = len(slots) == B
+            L0 = self.uniform_len if (all_active and self.uniform_len is not None) else self.lengths[slots[0]]
+            is_active_uniform = (all_active and self.uniform_len is not None) or all(
+                self.lengths[b] == L0 for b in slots
+            )
+            if is_active_uniform:
+                L = L0
                 end = L + 1
                 if end > self.max_seq_len:
                     self._ensure_buffers(
@@ -535,9 +580,17 @@ class BatchedDsaLayerV2:
                 self.pos_buf.fill_(end)
                 ix = select_indices_from_scores(scores, self.pos_buf, pool_size, topk)
                 ob, _ = self._mla_kernel(q_new, self.kv_buf, ix.unsqueeze(1).contiguous())
-                self._attn_out[:B].copy_(ob[:, 0])
-                self.uniform_len = end
-                self.lengths = [end] * B
+                if all_active:
+                    self._attn_out[:B].copy_(ob[:, 0])
+                    self.uniform_len = end
+                    self.lengths = [end] * B
+                else:
+                    act_idx = torch.tensor(slots, dtype=torch.long, device=x.device)
+                    self._attn_out.zero_()
+                    self._attn_out[act_idx] = ob[act_idx, 0]
+                    self.uniform_len = None
+                    for b in slots:
+                        self.lengths[b] = end
             else:
                 max_end = max(self.lengths[b] for b in slots) + 1
                 if max_end > self.max_seq_len:
@@ -659,6 +712,15 @@ class BatchedDualRolloutV2:
         for c in self.dsa_layers:
             c.clear_slot(slot_idx)
 
+    def clone_slot(self, src_slot: int, dst_slot: int):
+        """Exact bit-for-bit copy of post-prefill state from ``src_slot`` to ``dst_slot``."""
+        if src_slot == dst_slot:
+            return
+        for c in self.kda_layers:
+            c.clone_slot(src_slot, dst_slot)
+        for c in self.dsa_layers:
+            c.clone_slot(src_slot, dst_slot)
+
     def set_prefill(self, slot_idx: int):
         self._in_decode = False
         for c in self.kda_layers:
@@ -754,22 +816,53 @@ class BatchedDualRolloutV2:
                     pm_sliced,
                 )
 
-            def _padded_cp(hidden_states, _orig=orig_cp, _self=self, _B=B, _tile=tile):
+            pad_buf_holder: list[torch.Tensor | None] = [None]
+
+            def _padded_cp(
+                hidden_states,
+                _orig=orig_cp,
+                _self=self,
+                _B=B,
+                _tile=tile,
+                _pad_buf=pad_buf_holder,
+            ):
                 out = _orig(hidden_states)
                 if not _self._in_decode:
                     return out
                 slots = _self._active_slots
                 if slots is None:
                     if out.shape[0] == _B and _B < _tile:
-                        return F.pad(out, (0, 0, 0, 0, 0, _tile - _B))
+                        buf = _pad_buf[0]
+                        target_shape = (_tile, *out.shape[1:])
+                        if (
+                            buf is None
+                            or buf.shape != target_shape
+                            or buf.dtype != out.dtype
+                            or buf.device != out.device
+                        ):
+                            buf = out.new_zeros(target_shape)
+                            _pad_buf[0] = buf
+                        buf[:_B].copy_(out)
+                        return buf
                     return out
                 if len(slots) == _tile:
                     return out
-                full = out.new_zeros((_tile, *out.shape[1:]))
+                buf = _pad_buf[0]
+                target_shape = (_tile, *out.shape[1:])
+                if (
+                    buf is None
+                    or buf.shape != target_shape
+                    or buf.dtype != out.dtype
+                    or buf.device != out.device
+                ):
+                    buf = out.new_zeros(target_shape)
+                    _pad_buf[0] = buf
+                else:
+                    buf[:_B].zero_()
                 if slots:
                     idx = _self._get_active_idx_gpu(out.device)
-                    full.index_copy_(0, idx, out)
-                return full
+                    buf.index_copy_(0, idx, out)
+                return buf
 
             td.dispatch_preprocess = _sliced_dp
             td.combine_postprocess = _padded_cp

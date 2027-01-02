@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import time
 from typing import Any, Callable, Sequence
 
-from megatron_kl0.config import KL0Config, VALID_ROLLOUT_BACKENDS
+from megatron_kl0.config import KL0Config, VALID_ROLLOUT_BACKENDS, parse_bool_env
 from megatron_kl0.integrations.megatron import RuntimeContext, get_tp_group
 from megatron_kl0.integrations.slime import (
     forward_packed_batch,
@@ -268,16 +268,76 @@ def rollout_batched(
 
         with rollout_ctx as cache:
             t_pre0 = time.perf_counter()
-            for b in range(B):
-                cache.set_prefill(b)
-                raw = batch_fn(seqs[b], 1)
-                data = prepare_packed_batch(ctx.sm, ctx.data_iterator_cls, a, raw)
-                logits = forward_packed_batch(m, data)
-                row = logits[0, len(seqs[b]) - 1].float().clone()
-                nxt = torch.multinomial(row.softmax(0), 1, generator=gen)
-                lp, _ = calc_lp(row[None], nxt, tp_group, chunk_size=a.log_probs_chunk_size)
-                first_toks.append(nxt[0])
-                logps[b].append(lp.reshape(()))
+            shared_prefix_enabled = parse_bool_env("MEGATRON_KL0_SHARED_PREFIX_PREFILL", True)
+            can_clone = shared_prefix_enabled and callable(getattr(cache, "clone_slot", None))
+            use_shared_prefix = False
+            unique_first_slots: list[int] = []
+            slot_source: list[int] = []
+            global_unique = B
+            if can_clone and B > 0:
+                prompt_to_first: dict[tuple[int, ...], int] = {}
+                for b, p in enumerate(prompts_local):
+                    key = tuple(int(t) for t in p)
+                    first_b = prompt_to_first.get(key)
+                    if first_b is None:
+                        prompt_to_first[key] = b
+                        unique_first_slots.append(b)
+                        slot_source.append(b)
+                    else:
+                        slot_source.append(first_b)
+                local_unique = len(unique_first_slots)
+                import torch.distributed as dist
+
+                distributed = dist.is_available() and dist.is_initialized() and ctx.world_size > 1
+                if distributed:
+                    u_meta = torch.tensor([local_unique], dtype=torch.int64, device=seqs[0].device)
+                    dist.all_reduce(u_meta, op=dist.ReduceOp.MAX)
+                    global_unique = int(u_meta.item())
+                else:
+                    global_unique = local_unique
+                use_shared_prefix = global_unique < B
+
+            if use_shared_prefix:
+                idle_packed = None
+                if global_unique > len(unique_first_slots):
+                    idle_packed = prepare_packed_batch(
+                        ctx.sm,
+                        ctx.data_iterator_cls,
+                        a,
+                        batch_fn(torch.zeros((16,), dtype=torch.long, device=seqs[0].device), 1),
+                    )
+                unique_rows: dict[int, torch.Tensor] = {}
+                for u_idx in range(global_unique):
+                    if u_idx < len(unique_first_slots):
+                        b0 = unique_first_slots[u_idx]
+                        cache.set_prefill(b0)
+                        raw = batch_fn(seqs[b0], 1)
+                        data = prepare_packed_batch(ctx.sm, ctx.data_iterator_cls, a, raw)
+                        logits = forward_packed_batch(m, data)
+                        unique_rows[b0] = logits[0, len(seqs[b0]) - 1].float().clone()
+                    else:
+                        cache.set_idle()
+                        forward_packed_batch(m, idle_packed)
+                for b in range(B):
+                    src = slot_source[b]
+                    if src != b:
+                        cache.clone_slot(src, b)
+                    row = unique_rows[src]
+                    nxt = torch.multinomial(row.softmax(0), 1, generator=gen)
+                    lp, _ = calc_lp(row[None], nxt, tp_group, chunk_size=a.log_probs_chunk_size)
+                    first_toks.append(nxt[0])
+                    logps[b].append(lp.reshape(()))
+            else:
+                for b in range(B):
+                    cache.set_prefill(b)
+                    raw = batch_fn(seqs[b], 1)
+                    data = prepare_packed_batch(ctx.sm, ctx.data_iterator_cls, a, raw)
+                    logits = forward_packed_batch(m, data)
+                    row = logits[0, len(seqs[b]) - 1].float().clone()
+                    nxt = torch.multinomial(row.softmax(0), 1, generator=gen)
+                    lp, _ = calc_lp(row[None], nxt, tp_group, chunk_size=a.log_probs_chunk_size)
+                    first_toks.append(nxt[0])
+                    logps[b].append(lp.reshape(()))
             torch.cuda.synchronize()
             prefill_ms = (time.perf_counter() - t_pre0) * 1000.0
 

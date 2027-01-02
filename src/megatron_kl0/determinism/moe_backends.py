@@ -298,6 +298,16 @@ class MoEBackendObserver:
         try:
             for layer in self._moe_layers:
                 td = layer.token_dispatcher
+                has_obs_attr = "_megatron_kl0_obs_counts" in td.__dict__
+                prev_obs_attr = td.__dict__.get("_megatron_kl0_obs_counts")
+                setattr(td, "_megatron_kl0_obs_counts", self._counts)
+                self._restore_callbacks.append(
+                    lambda _td=td, _had=has_obs_attr, _prev=prev_obs_attr: (
+                        setattr(_td, "_megatron_kl0_obs_counts", _prev)
+                        if _had
+                        else (_td.__dict__.pop("_megatron_kl0_obs_counts", None))
+                    )
+                )
                 for method_name in ("token_dispatch", "token_combine"):
                     if not hasattr(td, method_name) or not callable(getattr(td, method_name)):
                         continue

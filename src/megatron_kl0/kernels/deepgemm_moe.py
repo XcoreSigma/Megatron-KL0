@@ -91,11 +91,13 @@ def _get_deep_gemm_fn():
 _MASKED_EVAL_ENV = "MEGATRON_KL0_DEEPGEMM_MASKED_EVAL"
 _MASKED_MAX_TOKENS_ENV = "MEGATRON_KL0_DEEPGEMM_MASKED_MAX_TOKENS"
 _DIRECT_DEEPEP_ENV = "MEGATRON_KL0_DEEPGEMM_DIRECT_DEEPEP"
+_DIRECT_DEEPEP_GRAPH_ENV = "MEGATRON_KL0_DIRECT_DEEPEP_GRAPH"
 _MASKED_BUCKETS = (64, 128, 256)
 _MASKED_EXPECTED_M = {64: 4, 128: 8, 256: 16}
 
 _TRITON_MASKED_OPS: tuple[Callable[..., Any], Callable[..., Any]] | None = None
 _TRITON_DIRECT_DEEPEP_OPS: tuple[Callable[..., Any], Callable[..., Any], Callable[..., Any], Callable[..., Any]] | None = None
+_TRITON_DIRECT_DEEPEP_GRAPH_OPS: tuple[Callable[..., Any], Callable[..., Any], Callable[..., Any], Callable[..., Any]] | None = None
 
 
 def _get_deep_gemm_masked_fn():
@@ -588,6 +590,253 @@ def _get_triton_direct_deepep_ops() -> tuple[Callable[..., Any], Callable[..., A
     return _TRITON_DIRECT_DEEPEP_OPS
 
 
+def _get_triton_direct_deepep_graph_ops() -> tuple[Callable[..., Any], Callable[..., Any], Callable[..., Any], Callable[..., Any]]:
+    """Return CUDA-graph-capturable Triton kernels reading ``n_recv`` from a 1-element GPU tensor."""
+    global _TRITON_DIRECT_DEEPEP_GRAPH_OPS
+    if _TRITON_DIRECT_DEEPEP_GRAPH_OPS is not None:
+        return _TRITON_DIRECT_DEEPEP_GRAPH_OPS
+
+    import triton
+    import triton.language as tl
+
+    _, _, run_swiglu_3d, _ = _get_triton_direct_deepep_ops()
+
+    @triton.jit
+    def _direct_meta_graph_kernel(
+        indices_ptr,
+        probs_ptr,
+        tok_slot_ptr,
+        probs_3d_ptr,
+        masked_m1_ptr,
+        masked_m2_ptr,
+        n_recv_ptr,
+        stride_i0,
+        stride_p0,
+        stride_ts0,
+        TOPK: tl.constexpr,
+        TOPK_PAD: tl.constexpr,
+        LOCAL_E: tl.constexpr,
+        MAX_M: tl.constexpr,
+        REV1: tl.constexpr,
+        REV2: tl.constexpr,
+    ):
+        e = tl.program_id(0)
+        n_recv = tl.load(n_recv_ptr).to(tl.int32)
+        e_slot1 = (LOCAL_E - 1 - e) if REV1 else e
+        e_slot2 = (LOCAL_E - 1 - e) if REV2 else e
+        k_offs = tl.arange(0, TOPK_PAD)
+        k_mask = k_offs < TOPK
+        slot = 0
+        for r in range(0, n_recv):
+            idx_vec = tl.load(indices_ptr + r * stride_i0 + k_offs, mask=k_mask, other=-1)
+            match = idx_vec == e
+            if tl.sum(match.to(tl.int32), axis=0) > 0:
+                k_hit = tl.sum(tl.where(match, k_offs, 0), axis=0)
+                p_val = tl.load(probs_ptr + r * stride_p0 + k_hit).to(tl.float32)
+                tl.store(tok_slot_ptr + r * stride_ts0 + k_hit, slot)
+                tl.store(probs_3d_ptr + e_slot1.to(tl.int64) * MAX_M + slot, p_val)
+                slot += 1
+        tl.store(masked_m1_ptr + e_slot1, slot)
+        if REV2 != REV1:
+            tl.store(masked_m2_ptr + e_slot2, slot)
+
+    @triton.jit
+    def _direct_scatter_graph_kernel(
+        recv_x_ptr,
+        indices_ptr,
+        tok_slot_ptr,
+        x_3d_ptr,
+        n_recv_ptr,
+        stride_rx0,
+        stride_i0,
+        stride_ts0,
+        stride_x3_e,
+        stride_x3_m,
+        TOPK: tl.constexpr,
+        LOCAL_E: tl.constexpr,
+        REV1: tl.constexpr,
+        H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        n_recv = tl.load(n_recv_ptr).to(tl.int32)
+        if r >= n_recv:
+            return
+        bh = tl.program_id(1)
+        cols = bh * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask = cols < H
+        val = tl.load(recv_x_ptr + r.to(tl.int64) * stride_rx0 + cols, mask=mask)
+        for k in tl.static_range(0, TOPK):
+            e = tl.load(indices_ptr + r * stride_i0 + k).to(tl.int32)
+            if e >= 0:
+                slot = tl.load(tok_slot_ptr + r * stride_ts0 + k).to(tl.int32)
+                e_slot1 = (LOCAL_E - 1 - e) if REV1 else e
+                tl.store(
+                    x_3d_ptr + e_slot1.to(tl.int64) * stride_x3_e + slot.to(tl.int64) * stride_x3_m + cols,
+                    val,
+                    mask=mask,
+                )
+
+    @triton.jit
+    def _direct_unpermute_graph_kernel(
+        out2_3d_ptr,
+        indices_ptr,
+        tok_slot_ptr,
+        out_recv_ptr,
+        n_recv_ptr,
+        stride_o2_e,
+        stride_o2_m,
+        stride_i0,
+        stride_ts0,
+        stride_or0,
+        TOPK: tl.constexpr,
+        TOPK_PAD: tl.constexpr,
+        LOCAL_E: tl.constexpr,
+        REV2: tl.constexpr,
+        H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        n_recv = tl.load(n_recv_ptr).to(tl.int32)
+        if r >= n_recv:
+            return
+        bh = tl.program_id(1)
+        cols = bh * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask = cols < H
+        k_offs = tl.arange(0, TOPK_PAD)
+        k_mask = k_offs < TOPK
+        e_vec = tl.load(indices_ptr + r * stride_i0 + k_offs, mask=k_mask, other=-1).to(tl.int32)
+        s_vec = tl.load(tok_slot_ptr + r * stride_ts0 + k_offs, mask=k_mask, other=0).to(tl.int32)
+        acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        prev_e = LOCAL_E
+        for _ in tl.static_range(0, TOPK):
+            cand = tl.where(e_vec < prev_e, e_vec, -1)
+            max_e = tl.max(cand, axis=0)
+            if max_e >= 0:
+                is_max = e_vec == max_e
+                slot = tl.sum(tl.where(is_max, s_vec, 0), axis=0)
+                e_slot2 = (LOCAL_E - 1 - max_e) if REV2 else max_e
+                v = tl.load(
+                    out2_3d_ptr + e_slot2.to(tl.int64) * stride_o2_e + slot.to(tl.int64) * stride_o2_m + cols,
+                    mask=mask,
+                ).to(tl.float32)
+                acc += v
+                prev_e = max_e
+        tl.store(out_recv_ptr + r.to(tl.int64) * stride_or0 + cols, acc.to(tl.bfloat16), mask=mask)
+
+    def _run_meta_graph(
+        indices: torch.Tensor,
+        probs: torch.Tensor,
+        tok_slot: torch.Tensor,
+        probs_3d: torch.Tensor,
+        masked_m1: torch.Tensor,
+        masked_m2: torch.Tensor,
+        n_recv_gpu: torch.Tensor,
+        *,
+        local_e: int,
+        max_m: int,
+        rev1: bool,
+        rev2: bool,
+    ) -> None:
+        topk = int(indices.shape[1])
+        topk_pad = max(2, triton.next_power_of_2(topk))
+        _direct_meta_graph_kernel[(local_e,)](
+            indices,
+            probs,
+            tok_slot,
+            probs_3d,
+            masked_m1,
+            masked_m2,
+            n_recv_gpu,
+            indices.stride(0),
+            probs.stride(0),
+            tok_slot.stride(0),
+            TOPK=topk,
+            TOPK_PAD=topk_pad,
+            LOCAL_E=local_e,
+            MAX_M=max_m,
+            REV1=rev1,
+            REV2=rev2,
+            num_warps=4,
+        )
+
+    def _run_scatter_graph(
+        recv_x: torch.Tensor,
+        indices: torch.Tensor,
+        tok_slot: torch.Tensor,
+        x_3d: torch.Tensor,
+        n_recv_gpu: torch.Tensor,
+        *,
+        local_e: int,
+        max_m: int,
+        rev1: bool,
+    ) -> None:
+        h = int(recv_x.shape[1])
+        topk = int(indices.shape[1])
+        block_h = 512
+        _direct_scatter_graph_kernel[(max_m, triton.cdiv(h, block_h))](
+            recv_x,
+            indices,
+            tok_slot,
+            x_3d,
+            n_recv_gpu,
+            recv_x.stride(0),
+            indices.stride(0),
+            tok_slot.stride(0),
+            x_3d.stride(0),
+            x_3d.stride(1),
+            TOPK=topk,
+            LOCAL_E=local_e,
+            REV1=rev1,
+            H=h,
+            BLOCK_H=block_h,
+            num_warps=8,
+        )
+
+    def _run_unpermute_graph(
+        out2_3d: torch.Tensor,
+        indices: torch.Tensor,
+        tok_slot: torch.Tensor,
+        out_recv: torch.Tensor,
+        n_recv_gpu: torch.Tensor,
+        *,
+        local_e: int,
+        max_m: int,
+        rev2: bool,
+    ) -> None:
+        h = int(out_recv.shape[1])
+        topk = int(indices.shape[1])
+        topk_pad = max(2, triton.next_power_of_2(topk))
+        block_h = 512
+        _direct_unpermute_graph_kernel[(max_m, triton.cdiv(h, block_h))](
+            out2_3d,
+            indices,
+            tok_slot,
+            out_recv,
+            n_recv_gpu,
+            out2_3d.stride(0),
+            out2_3d.stride(1),
+            indices.stride(0),
+            tok_slot.stride(0),
+            out_recv.stride(0),
+            TOPK=topk,
+            TOPK_PAD=topk_pad,
+            LOCAL_E=local_e,
+            REV2=rev2,
+            H=h,
+            BLOCK_H=block_h,
+            num_warps=8,
+        )
+
+    _TRITON_DIRECT_DEEPEP_GRAPH_OPS = (
+        _run_meta_graph,
+        _run_scatter_graph,
+        run_swiglu_3d,
+        _run_unpermute_graph,
+    )
+    return _TRITON_DIRECT_DEEPEP_GRAPH_OPS
+
+
 def _classify_direct_swiglu_mode(experts: Any, cfg: Any) -> tuple[int, float] | None:
     """Return ``(act_mode, clamp_limit)`` or ``None`` if unsupported.
 
@@ -995,6 +1244,7 @@ class DeepGemmExpertController:
         masked_eval: bool | None = None,
         masked_max_tokens: int | None = None,
         direct_deepep: bool | None = None,
+        direct_deepep_graph: bool | None = None,
         te_grouped_mlp_cls: type | None = None,
         ring_size: int = 16,
         jit_cache_dir: str | Path | None = None,
@@ -1027,6 +1277,11 @@ class DeepGemmExpertController:
         self._direct_deepep_enabled = (
             parse_bool_env(_DIRECT_DEEPEP_ENV, True) if direct_deepep is None else bool(direct_deepep)
         )
+        self._direct_deepep_graph_enabled = (
+            parse_bool_env(_DIRECT_DEEPEP_GRAPH_ENV, True)
+            if direct_deepep_graph is None
+            else bool(direct_deepep_graph)
+        )
         raw_max_tok = (
             int(masked_max_tokens)
             if masked_max_tokens is not None
@@ -1039,6 +1294,10 @@ class DeepGemmExpertController:
         self._fast_weight_views: dict[int, tuple[tuple[Any, ...], torch.device, tuple[torch.Tensor, bool, str]]] = {}
         self._masked_buffers: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
         self._direct_deepep_buffers: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._direct_deepep_graph_bufs: dict[tuple[Any, ...], dict[str, torch.Tensor]] = {}
+        self._direct_deepep_graphs: dict[tuple[Any, ...], torch.cuda.CUDAGraph] = {}
+        self._direct_graph_pools: dict[str, Any] = {}
+        self._direct_cap_streams: dict[str, Any] = {}
         self._wrapped_linears: list[tuple[Any, bool, Any]] = []
         self._attached_mlps: list[Any] = []
         self._target_mlp_ids: set[int] = set()
@@ -1187,6 +1446,10 @@ class DeepGemmExpertController:
             self._fast_weight_views.clear()
             self._masked_buffers.clear()
             self._direct_deepep_buffers.clear()
+            self._direct_deepep_graph_bufs.clear()
+            self._direct_deepep_graphs.clear()
+            self._direct_graph_pools.clear()
+            self._direct_cap_streams.clear()
             self._id_builder.clear()
             _ACTIVE_CONTROLLERS.discard(self)
             if _MODEL_CONTROLLERS.get(self.model) is self:
@@ -1203,7 +1466,7 @@ class DeepGemmExpertController:
             return None
         w0 = ws[0]
         dev = w0.device
-        sig = tuple((w.data_ptr(), w.shape, w.stride(), w.dtype) for w in ws)
+        sig = tuple(w.data_ptr() for w in ws) + (w0.shape, w0.stride(), w0.dtype)
         lin_id = id(lin)
         cached = self._fast_weight_views.get(lin_id)
         if cached is not None and cached[0] == sig and cached[1] == dev:
@@ -1235,20 +1498,193 @@ class DeepGemmExpertController:
             self._direct_deepep_buffers[key] = bufs
         return bufs
 
-    def try_run_direct_deepep_masked_eval(
+    def _get_direct_deepep_graph_buffers(
+        self,
+        device: torch.device,
+        stream_handle: int,
+        local_e: int,
+        max_m: int,
+        h_in: int,
+        h_out: int,
+        topk: int,
+        idx_dtype: torch.dtype,
+    ) -> dict[str, torch.Tensor]:
+        key = (str(device), stream_handle, local_e, max_m, h_in, h_out, topk, idx_dtype)
+        gbuf = self._direct_deepep_graph_bufs.get(key)
+        if gbuf is None:
+            gbuf = {
+                "recv_x": torch.zeros((max_m, h_in), dtype=torch.bfloat16, device=device),
+                "indices": torch.full((max_m, topk), -1, dtype=idx_dtype, device=device),
+                "probs": torch.zeros((max_m, topk), dtype=torch.float32, device=device),
+                "out_recv": torch.zeros((max_m, h_out), dtype=torch.bfloat16, device=device),
+                "n_recv": torch.zeros((1,), dtype=torch.int32, device=device),
+            }
+            self._direct_deepep_graph_bufs[key] = gbuf
+        return gbuf
+
+    def _run_direct_deepep_graphed(
+        self,
+        mlp: Any,
+        recv_c: torch.Tensor,
+        idx_c: torch.Tensor,
+        probs_c: torch.Tensor,
+        n_recv: int,
+        *,
+        dev: torch.device,
+        local_e: int,
+        max_m: int,
+        expected_m: int,
+        h_in: int,
+        fc1_out: int,
+        fc2_in: int,
+        h_out: int,
+        topk: int,
+        w1_packed: torch.Tensor,
+        w2_packed: torch.Tensor,
+        rev1: bool,
+        rev2: bool,
+        act_mode: int,
+        clamp_limit: float,
+        allow_alias_output: bool,
+    ) -> torch.Tensor:
+        cur_stream = torch.cuda.current_stream(dev)
+        stream_handle = int(cur_stream.cuda_stream)
+        gbuf = self._get_direct_deepep_graph_buffers(
+            dev, stream_handle, local_e, max_m, h_in, h_out, topk, idx_c.dtype
+        )
+        gbuf["recv_x"][:n_recv].copy_(recv_c)
+        gbuf["indices"][:n_recv].copy_(idx_c)
+        gbuf["probs"][:n_recv].copy_(probs_c)
+        gbuf["n_recv"].fill_(n_recv)
+
+        gkey = (
+            id(mlp),
+            str(dev),
+            stream_handle,
+            local_e,
+            max_m,
+            expected_m,
+            topk,
+            idx_c.dtype,
+            w1_packed.data_ptr(),
+            w2_packed.data_ptr(),
+            rev1,
+            rev2,
+            act_mode,
+            clamp_limit,
+        )
+        graph = self._direct_deepep_graphs.get(gkey)
+        if graph is None:
+            # Evict any superseded weight-pointer graph for this exact (mlp, device, stream, max_m) slot.
+            stale = [
+                k for k in self._direct_deepep_graphs
+                if k[0] == id(mlp) and k[1] == str(dev) and k[2] == stream_handle and k[4] == max_m
+            ]
+            for k in stale:
+                del self._direct_deepep_graphs[k]
+
+            x_3d, out1_3d, act_3d, out2_3d, masked_m1, masked_m2, _ = self._get_masked_buffers(
+                dev, local_e, max_m, h_in, fc1_out, fc2_in, h_out
+            )
+            m2_buf = masked_m1 if rev1 == rev2 else masked_m2
+            tok_slot, probs_3d = self._get_direct_deepep_buffers(dev, local_e, max_m, max_m, topk)
+            run_meta_g, run_scatter_g, run_swiglu_3d, run_unpermute_g = _get_triton_direct_deepep_graph_ops()
+            recv_buf = gbuf["recv_x"]
+            idx_buf = gbuf["indices"]
+            probs_buf = gbuf["probs"]
+            out_buf = gbuf["out_recv"]
+            n_recv_buf = gbuf["n_recv"]
+            masked_gemm = self._masked_gemm_fn
+
+            def _direct_graph_body():
+                run_meta_g(
+                    idx_buf,
+                    probs_buf,
+                    tok_slot,
+                    probs_3d,
+                    masked_m1,
+                    m2_buf,
+                    n_recv_buf,
+                    local_e=local_e,
+                    max_m=max_m,
+                    rev1=rev1,
+                    rev2=rev2,
+                )
+                run_scatter_g(
+                    recv_buf,
+                    idx_buf,
+                    tok_slot,
+                    x_3d,
+                    n_recv_buf,
+                    local_e=local_e,
+                    max_m=max_m,
+                    rev1=rev1,
+                )
+                masked_gemm(x_3d, w1_packed, out1_3d, masked_m1, expected_m)
+                run_swiglu_3d(
+                    out1_3d,
+                    probs_3d,
+                    masked_m1,
+                    act_3d,
+                    local_e=local_e,
+                    max_m=max_m,
+                    rev1=rev1,
+                    rev2=rev2,
+                    act_mode=act_mode,
+                    clamp_limit=clamp_limit,
+                )
+                masked_gemm(act_3d, w2_packed, out2_3d, m2_buf, expected_m)
+                run_unpermute_g(
+                    out2_3d,
+                    idx_buf,
+                    tok_slot,
+                    out_buf,
+                    n_recv_buf,
+                    local_e=local_e,
+                    max_m=max_m,
+                    rev2=rev2,
+                )
+
+            dev_key = str(dev)
+            pool = self._direct_graph_pools.get(dev_key)
+            if pool is None:
+                pool = torch.cuda.graph_pool_handle()
+                self._direct_graph_pools[dev_key] = pool
+            cap_stream = self._direct_cap_streams.get(dev_key)
+            if cap_stream is None:
+                cap_stream = torch.cuda.Stream(device=dev)
+                self._direct_cap_streams[dev_key] = cap_stream
+
+            cap_stream.wait_stream(cur_stream)
+            with torch.cuda.stream(cap_stream):
+                _direct_graph_body()
+                _direct_graph_body()
+            cur_stream.wait_stream(cap_stream)
+            torch.cuda.synchronize(dev)
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=pool, stream=cap_stream):
+                _direct_graph_body()
+            torch.cuda.synchronize(dev)
+            self._direct_deepep_graphs[gkey] = graph
+
+        graph.replay()
+        self._counts["eval.deepgemm_direct_deepep_graph"] += 1
+        out_view = gbuf["out_recv"][:n_recv]
+        return out_view if allow_alias_output else out_view.clone()
+
+    def try_run_direct_deepep_masked_eval_direct(
         self,
         mlp: Any,
         recv_x: torch.Tensor,
+        indices: Any,
+        probs: Any,
+        tokens_per_expert: Any,
+        *,
+        allow_alias_output: bool = False,
     ) -> torch.Tensor | None:
-        """Run small-batch eval directly from DeepEP dispatch output to combine input.
-
-        Bypasses ``fused_indices_to_multihot`` + ``fused_permute`` + 4x 2D<->3D
-        scatter/gather + ``fused_unpermute`` by scattering ``recv_x`` directly into the
-        3D masked DeepGEMM buffers, applying bit-exact 3D SwiGLU*probs, and unpermuting
-        from 3D directly back to ``[N_recv, H]`` in ascending-expert FP32 accumulation
-        order. Returns ``None`` whenever any precondition is not met so the caller runs
-        the standard ``routed_experts_compute`` path with zero silent numeric change.
-        """
+        """Fast entry point accepting DeepEP dispatch outputs directly (avoiding host tensor wrapping)."""
+        row_stats_val = os.environ.get("ROW_STATS")
         if (
             not self._direct_deepep_enabled
             or not self._masked_eval_enabled
@@ -1256,7 +1692,7 @@ class DeepGemmExpertController:
             or self._masked_gemm_fn is None
             or getattr(mlp, "training", False)
             or torch.is_grad_enabled()
-            or parse_bool_env("ROW_STATS", False)
+            or (row_stats_val is not None and parse_bool_env("ROW_STATS", False))
         ):
             return None
 
@@ -1291,9 +1727,6 @@ class DeepGemmExpertController:
         if getattr(cm, "router_dtype", None) == "fp64":
             return None
 
-        indices = getattr(cm, "dispatched_indices", None)
-        probs = getattr(cm, "dispatched_probs", None)
-        tokens_per_expert = getattr(cm, "tokens_per_expert", None)
         if (
             not isinstance(indices, torch.Tensor)
             or not isinstance(probs, torch.Tensor)
@@ -1382,104 +1815,138 @@ class DeepGemmExpertController:
         if len(tokens_per_expert) != local_e:
             return None
 
-        x_3d, out1_3d, act_3d, out2_3d, masked_m1, masked_m2, _ = self._get_masked_buffers(
-            dev, local_e, max_m, h_in, fc1_out, fc2_in, h_out
-        )
-        m2_buf = masked_m1 if rev1 == rev2 else masked_m2
         recv_c = recv_x if recv_x.is_contiguous() else recv_x.contiguous()
         idx_c = indices if indices.is_contiguous() else indices.contiguous()
         probs_c = probs if probs.is_contiguous() else probs.contiguous()
-        out_recv = torch.empty((n_recv, h_out), dtype=torch.bfloat16, device=dev)
 
-        if dev.type == "cuda":
-            tok_slot, probs_3d = self._get_direct_deepep_buffers(dev, local_e, max_m, n_recv, topk)
-            run_meta, run_scatter, run_swiglu_3d, run_unpermute = _get_triton_direct_deepep_ops()
-            run_meta(
+        use_graph = (
+            dev.type == "cuda"
+            and self._direct_deepep_graph_enabled
+            and w1_kind != "copy"
+            and w2_kind != "copy"
+            and 0 < n_recv <= max_m
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        if use_graph:
+            out_recv = self._run_direct_deepep_graphed(
+                mlp,
+                recv_c,
                 idx_c,
                 probs_c,
-                tok_slot,
-                probs_3d,
-                masked_m1,
-                m2_buf,
+                n_recv,
+                dev=dev,
                 local_e=local_e,
                 max_m=max_m,
-                rev1=rev1,
-                rev2=rev2,
-            )
-            run_scatter(recv_c, idx_c, tok_slot, x_3d, local_e=local_e, rev1=rev1)
-            self._masked_gemm_fn(x_3d, w1_packed, out1_3d, masked_m1, expected_m)
-            run_swiglu_3d(
-                out1_3d,
-                probs_3d,
-                masked_m1,
-                act_3d,
-                local_e=local_e,
-                max_m=max_m,
+                expected_m=expected_m,
+                h_in=h_in,
+                fc1_out=fc1_out,
+                fc2_in=fc2_in,
+                h_out=h_out,
+                topk=topk,
+                w1_packed=w1_packed,
+                w2_packed=w2_packed,
                 rev1=rev1,
                 rev2=rev2,
                 act_mode=act_mode,
                 clamp_limit=clamp_limit,
+                allow_alias_output=allow_alias_output,
             )
-            self._masked_gemm_fn(act_3d, w2_packed, out2_3d, m2_buf, expected_m)
-            run_unpermute(out2_3d, idx_c, tok_slot, out_recv, local_e=local_e, rev2=rev2)
         else:
-            # Pure-PyTorch CPU reference matching TE moe_unpermute descending-expert FP32 accumulation.
-            idx_list = idx_c.tolist()
-            probs_list = probs_c.tolist()
-            tok_slot_cpu = [[-1] * topk for _ in range(n_recv)]
-            probs_3d_cpu = torch.zeros((local_e, max_m), dtype=torch.float32, device=dev)
-            masked_m1.zero_()
-            if rev1 != rev2:
-                masked_m2.zero_()
-            for e in range(local_e):
-                es1 = (local_e - 1 - e) if rev1 else e
-                es2 = (local_e - 1 - e) if rev2 else e
-                slot = 0
-                for r in range(n_recv):
-                    row_idx = idx_list[r]
-                    for k in range(topk):
-                        if row_idx[k] == e:
-                            tok_slot_cpu[r][k] = slot
-                            probs_3d_cpu[es1, slot] = probs_list[r][k]
-                            x_3d[es1, slot].copy_(recv_c[r])
-                            slot += 1
-                            break
-                masked_m1[es1] = slot
-                if rev1 != rev2:
-                    masked_m2[es2] = slot
-            self._masked_gemm_fn(x_3d, w1_packed, out1_3d, masked_m1, expected_m)
-            for e in range(local_e):
-                es1 = (local_e - 1 - e) if rev1 else e
-                es2 = (local_e - 1 - e) if rev2 else e
-                cnt = int(masked_m1[es1].item())
-                if cnt > 0:
-                    fc1_e = out1_3d[es1, :cnt].float()
-                    x0, x1 = fc1_e[:, :fc2_in], fc1_e[:, fc2_in:]
-                    p_e = probs_3d_cpu[es1, :cnt].unsqueeze(-1)
-                    if act_mode == 0:
-                        act_e = (F.silu(x0) * x1 * p_e).to(torch.bfloat16)
-                    elif act_mode == 1:
-                        act_e = ((F.silu(x0) * x1).to(torch.bfloat16).float() * p_e).to(torch.bfloat16)
-                    else:
-                        g_c = x0.clamp(max=clamp_limit)
-                        u_c = x1.clamp(-clamp_limit, clamp_limit)
-                        act_e = ((F.silu(g_c) * u_c).to(torch.bfloat16).float() * p_e).to(torch.bfloat16)
-                    act_3d[es2, :cnt].copy_(act_e)
-            self._masked_gemm_fn(act_3d, w2_packed, out2_3d, m2_buf, expected_m)
-            for r in range(n_recv):
-                pairs = sorted(
-                    (
-                        (e_id, tok_slot_cpu[r][k])
-                        for k, e_id in enumerate(idx_list[r])
-                        if e_id >= 0
-                    ),
-                    reverse=True,
+            x_3d, out1_3d, act_3d, out2_3d, masked_m1, masked_m2, _ = self._get_masked_buffers(
+                dev, local_e, max_m, h_in, fc1_out, fc2_in, h_out
+            )
+            m2_buf = masked_m1 if rev1 == rev2 else masked_m2
+            out_recv = torch.empty((n_recv, h_out), dtype=torch.bfloat16, device=dev)
+
+            if dev.type == "cuda":
+                tok_slot, probs_3d = self._get_direct_deepep_buffers(dev, local_e, max_m, n_recv, topk)
+                run_meta, run_scatter, run_swiglu_3d, run_unpermute = _get_triton_direct_deepep_ops()
+                run_meta(
+                    idx_c,
+                    probs_c,
+                    tok_slot,
+                    probs_3d,
+                    masked_m1,
+                    m2_buf,
+                    local_e=local_e,
+                    max_m=max_m,
+                    rev1=rev1,
+                    rev2=rev2,
                 )
-                acc = torch.zeros((h_out,), dtype=torch.float32, device=dev)
-                for e_id, slot in pairs:
-                    es2 = (local_e - 1 - e_id) if rev2 else e_id
-                    acc = acc + out2_3d[es2, slot].float()
-                out_recv[r].copy_(acc.to(torch.bfloat16))
+                run_scatter(recv_c, idx_c, tok_slot, x_3d, local_e=local_e, rev1=rev1)
+                self._masked_gemm_fn(x_3d, w1_packed, out1_3d, masked_m1, expected_m)
+                run_swiglu_3d(
+                    out1_3d,
+                    probs_3d,
+                    masked_m1,
+                    act_3d,
+                    local_e=local_e,
+                    max_m=max_m,
+                    rev1=rev1,
+                    rev2=rev2,
+                    act_mode=act_mode,
+                    clamp_limit=clamp_limit,
+                )
+                self._masked_gemm_fn(act_3d, w2_packed, out2_3d, m2_buf, expected_m)
+                run_unpermute(out2_3d, idx_c, tok_slot, out_recv, local_e=local_e, rev2=rev2)
+            else:
+                # Pure-PyTorch CPU reference matching TE moe_unpermute descending-expert FP32 accumulation.
+                idx_list = idx_c.tolist()
+                probs_list = probs_c.tolist()
+                tok_slot_cpu = [[-1] * topk for _ in range(n_recv)]
+                probs_3d_cpu = torch.zeros((local_e, max_m), dtype=torch.float32, device=dev)
+                masked_m1.zero_()
+                if rev1 != rev2:
+                    masked_m2.zero_()
+                for e in range(local_e):
+                    es1 = (local_e - 1 - e) if rev1 else e
+                    es2 = (local_e - 1 - e) if rev2 else e
+                    slot = 0
+                    for r in range(n_recv):
+                        row_idx = idx_list[r]
+                        for k in range(topk):
+                            if row_idx[k] == e:
+                                tok_slot_cpu[r][k] = slot
+                                probs_3d_cpu[es1, slot] = probs_list[r][k]
+                                x_3d[es1, slot].copy_(recv_c[r])
+                                slot += 1
+                                break
+                    masked_m1[es1] = slot
+                    if rev1 != rev2:
+                        masked_m2[es2] = slot
+                self._masked_gemm_fn(x_3d, w1_packed, out1_3d, masked_m1, expected_m)
+                for e in range(local_e):
+                    es1 = (local_e - 1 - e) if rev1 else e
+                    es2 = (local_e - 1 - e) if rev2 else e
+                    cnt = int(masked_m1[es1].item())
+                    if cnt > 0:
+                        fc1_e = out1_3d[es1, :cnt].float()
+                        x0, x1 = fc1_e[:, :fc2_in], fc1_e[:, fc2_in:]
+                        p_e = probs_3d_cpu[es1, :cnt].unsqueeze(-1)
+                        if act_mode == 0:
+                            act_e = (F.silu(x0) * x1 * p_e).to(torch.bfloat16)
+                        elif act_mode == 1:
+                            act_e = ((F.silu(x0) * x1).to(torch.bfloat16).float() * p_e).to(torch.bfloat16)
+                        else:
+                            g_c = x0.clamp(max=clamp_limit)
+                            u_c = x1.clamp(-clamp_limit, clamp_limit)
+                            act_e = ((F.silu(g_c) * u_c).to(torch.bfloat16).float() * p_e).to(torch.bfloat16)
+                        act_3d[es2, :cnt].copy_(act_e)
+                self._masked_gemm_fn(act_3d, w2_packed, out2_3d, m2_buf, expected_m)
+                for r in range(n_recv):
+                    pairs = sorted(
+                        (
+                            (e_id, tok_slot_cpu[r][k])
+                            for k, e_id in enumerate(idx_list[r])
+                            if e_id >= 0
+                        ),
+                        reverse=True,
+                    )
+                    acc = torch.zeros((h_out,), dtype=torch.float32, device=dev)
+                    for e_id, slot in pairs:
+                        es2 = (local_e - 1 - e_id) if rev2 else e_id
+                        acc = acc + out2_3d[es2, slot].float()
+                    out_recv[r].copy_(acc.to(torch.bfloat16))
 
         self._counts["eval.deepgemm_forward"] += 2
         self._counts["eval.deepgemm_masked_forward"] += 2
@@ -1489,6 +1956,33 @@ class DeepGemmExpertController:
         self._counts[w1_kind] += 1
         self._counts[w2_kind] += 1
         return out_recv
+
+    def try_run_direct_deepep_masked_eval(
+        self,
+        mlp: Any,
+        recv_x: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Run small-batch eval directly from DeepEP dispatch output to combine input.
+
+        Bypasses ``fused_indices_to_multihot`` + ``fused_permute`` + 4x 2D<->3D
+        scatter/gather + ``fused_unpermute`` by scattering ``recv_x`` directly into the
+        3D masked DeepGEMM buffers, applying bit-exact 3D SwiGLU*probs, and unpermuting
+        from 3D directly back to ``[N_recv, H]`` in descending-expert FP32 accumulation
+        order. Returns ``None`` whenever any precondition is not met so the caller runs
+        the standard ``routed_experts_compute`` path with zero silent numeric change.
+        """
+        td = getattr(mlp, "token_dispatcher", None)
+        cm = getattr(td, "_comm_manager", None) if td is not None else None
+        if cm is None:
+            return None
+        return self.try_run_direct_deepep_masked_eval_direct(
+            mlp,
+            recv_x,
+            getattr(cm, "dispatched_indices", None),
+            getattr(cm, "dispatched_probs", None),
+            getattr(cm, "tokens_per_expert", None),
+            allow_alias_output=False,
+        )
 
     def _get_masked_buffers(
         self,
@@ -1755,6 +2249,7 @@ def install_deepgemm_experts(
     masked_eval: bool | None = None,
     masked_max_tokens: int | None = None,
     direct_deepep: bool | None = None,
+    direct_deepep_graph: bool | None = None,
     te_grouped_mlp_cls: type | None = None,
     ring_size: int = 16,
     jit_cache_dir: str | Path | None = None,
@@ -1772,6 +2267,7 @@ def install_deepgemm_experts(
         masked_eval=masked_eval,
         masked_max_tokens=masked_max_tokens,
         direct_deepep=direct_deepep,
+        direct_deepep_graph=direct_deepep_graph,
         te_grouped_mlp_cls=te_grouped_mlp_cls,
         ring_size=ring_size,
         jit_cache_dir=jit_cache_dir,
